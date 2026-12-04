@@ -8,11 +8,15 @@ import time
 import socketserver
 import threading
 from http import server
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from threading import Condition
 
 from picamera2 import Picamera2
 from picamera2.encoders import MJPEGEncoder
 from picamera2.outputs import FileOutput
+
+from flat_field import tables_from_imx219_raw, tuning_with_lens_shading
 
 # Loopback by default: this server has no auth, so it must never face the LAN.
 HOST = os.environ.get("CAM_HOST", "127.0.0.1")
@@ -23,7 +27,9 @@ picam2 = None
 # Why the sensor is not open, and what libcamera last saw; both go in the 503 body.
 camera_error = "camera not opened yet"
 camera_list = []
-_mode_lock = threading.Lock()      # one reconfigure at a time
+_mode_lock = threading.RLock()      # set_mode also takes this lock inside the HTTP handler
+_calibration_path = os.environ.get("CAM_CALIBRATION_PATH")
+CALIBRATION_PATH = Path(_calibration_path) if _calibration_path else None
 
 # The ISP scales the full-FOV detail mode down to this width; MJPEG of more will not keep up on a LAN.
 DETAIL_MAX_W = int(os.environ.get("CAM_DETAIL_MAX_W", 1640))
@@ -166,6 +172,31 @@ def do_white_balance():
     return {"red_gain": r, "blue_gain": b}
 
 
+def capture_flat_field(cam, exposure, analogue_gain):
+    """Capture a raw reference while MJPEG recording is stopped."""
+    size = (3280, 2464)
+    cam.configure(cam.create_still_configuration(
+        main={"size": (640, 480), "format": "RGB888"},
+        raw={"size": size, "format": "SBGGR10"},
+        sensor={"output_size": size, "bit_depth": 10},
+        controls={
+            "AeEnable": False,
+            "ExposureTime": exposure,
+            "AnalogueGain": analogue_gain,
+        },
+    ))
+    raw = cam.camera_configuration()["raw"]
+    if raw["format"] != "SBGGR10" or raw["size"] != size:
+        raise RuntimeError("The camera did not configure full-resolution BGGR10")
+    cam.start()
+    try:
+        with cam.captured_request(flush=True) as request:
+            frame = request.make_array("raw").view("<u2")[:, :size[0]]
+            return tables_from_imx219_raw(frame)
+    finally:
+        cam.stop()
+
+
 def _configure(cam, name):
     """Configure `cam` for one of pick_modes()'s modes and start MJPEG recording."""
     spec = available_modes.get(name) or available_modes["detail"]
@@ -182,6 +213,99 @@ def _configure(cam, name):
           f"from sensor {spec['sensor'][0]}x{spec['sensor'][1]}"
           f"{'' if spec['full_fov'] else '  (CROPPED -- narrower field of view)'}",
           flush=True)
+
+
+def load_calibration():
+    if CALIBRATION_PATH is None:
+        return {}
+    try:
+        with CALIBRATION_PATH.open(encoding="utf-8") as source:
+            return json.load(source)
+    except FileNotFoundError:
+        return {}
+
+
+def save_calibration(calibration):
+    """Replace the existing calibration only after the new file is complete."""
+    with NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=CALIBRATION_PATH.parent, delete=False
+    ) as destination:
+        temporary_path = Path(destination.name)
+        try:
+            json.dump(calibration, destination, allow_nan=False)
+            destination.flush()
+            os.fsync(destination.fileno())
+            destination.close()
+            temporary_path.replace(CALIBRATION_PATH)
+        finally:
+            destination.close()
+            temporary_path.unlink(missing_ok=True)
+
+
+def restore_camera(tuning, settings):
+    """Reopen the camera with the specified tuning and verify the stream."""
+    global picam2
+    camera = Picamera2(tuning=tuning) if tuning is not None else Picamera2()
+    try:
+        with output.condition:
+            previous_frame = output.frames
+        _configure(camera, settings["mode"])
+        picam2 = camera
+        with output.condition:
+            if not output.condition.wait_for(
+                lambda: output.frames > previous_frame, timeout=5.0
+            ):
+                raise RuntimeError("The camera did not resume streaming")
+        apply_controls(settings)
+    except Exception:
+        picam2 = None
+        camera.close()
+        raise
+
+
+def calibrate_camera():
+    global picam2, camera_error
+
+    if CALIBRATION_PATH is None:
+        return {"error": "Camera calibration storage is not configured"}
+    if picam2.camera_properties.get("Model") != "imx219":
+        return {"error": "Flat-field calibration requires an IMX219 sensor"}
+
+    previous = load_calibration()
+    base_tuning = Picamera2.load_tuning_file(
+        "imx219.json", dir="/usr/share/libcamera/ipa/rpi/vc4"
+    )
+    settings = get_controls()
+    camera = picam2
+    picam2 = None
+
+    try:
+        try:
+            camera.stop_recording()
+            tables = capture_flat_field(
+                camera, settings["exposure"], settings["analogue_gain"]
+            )
+            tuning = tuning_with_lens_shading(base_tuning, *tables)
+        finally:
+            camera.close()
+
+        restore_camera(tuning, settings)
+        gains = do_white_balance()
+        if "error" in gains:
+            raise RuntimeError(gains["error"])
+        save_calibration({"tuning": tuning, **gains})
+        return gains
+    except Exception as exc:
+        try:
+            if picam2 is not None:
+                camera, picam2 = picam2, None
+                camera.close()
+            restore_camera(previous.get("tuning"), settings)
+        except Exception as recovery_error:
+            camera_error = f"Calibration failed: {exc}. Recovery failed: {recovery_error}"
+            threading.Thread(target=open_camera_forever, daemon=True, name="camera-recovery").start()
+            raise RuntimeError(camera_error) from recovery_error
+        return {"error": str(exc)}
 
 
 def set_mode(name):
@@ -285,21 +409,27 @@ class Handler(server.BaseHTTPRequestHandler):
         # send_error() already ends the headers; ending them again appends stray bytes.
         if self.path not in ("/", "/stream.mjpg", "/controls", "/focus"):
             self.send_error(404)
+        elif self.path == "/controls":
+            if not _mode_lock.acquire(blocking=False):
+                self._json({"error": "Another camera operation is running"}, 409)
+                return
+            try:
+                if picam2 is None:
+                    self._json(unavailable(), 503)
+                else:
+                    self._guard(lambda: self._json(get_controls()))
+            finally:
+                _mode_lock.release()
         elif picam2 is None:
             self._json(unavailable(), 503)
-        elif self.path == "/controls":
-            self._guard(lambda: self._json(get_controls()))
         elif self.path == "/focus":
             self._json({"metric": len(output.frame or b"")})
         else:
             self._stream()
 
     def do_POST(self):
-        if self.path not in ("/controls", "/white_balance", "/mode"):
+        if self.path not in ("/controls", "/white_balance", "/mode", "/calibrate"):
             self.send_error(404)
-            return
-        if picam2 is None:
-            self._json(unavailable(), 503)
             return
         n = int(self.headers.get("Content-Length", 0) or 0)
         raw = self.rfile.read(n) if n else b"{}"
@@ -307,12 +437,22 @@ class Handler(server.BaseHTTPRequestHandler):
             d = json.loads(raw or b"{}")
         except ValueError:
             d = {}
-        if self.path == "/controls":
-            self._guard(lambda: self._json(apply_controls(d)))
-        elif self.path == "/mode":
-            self._guard(lambda: self._reply(set_mode(str(d.get("mode", ""))), 400))
-        else:
-            self._guard(lambda: self._reply(do_white_balance(), 409))
+        if not _mode_lock.acquire(blocking=False):
+            self._json({"error": "Another camera operation is running"}, 409)
+            return
+        try:
+            if picam2 is None:
+                self._json(unavailable(), 503)
+            elif self.path == "/controls":
+                self._guard(lambda: self._json(apply_controls(d)))
+            elif self.path == "/mode":
+                self._guard(lambda: self._reply(set_mode(str(d.get("mode", ""))), 400))
+            elif self.path == "/calibrate":
+                self._guard(lambda: self._reply(calibrate_camera(), 409))
+            else:
+                self._guard(lambda: self._reply(do_white_balance(), 409))
+        finally:
+            _mode_lock.release()
 
     def _stream(self):
         self.send_response(200)
@@ -376,12 +516,24 @@ def open_camera_forever():
     while True:
         cam = None
         try:
-            cam = Picamera2()
+            calibration = load_calibration()
+            tuning = calibration.get("tuning")
+            cam = Picamera2(tuning=tuning) if tuning is not None else Picamera2()
             available_modes = pick_modes(cam.sensor_modes, DETAIL_MAX_W)
             if not available_modes:
                 raise RuntimeError("sensor advertises no usable modes")
             _configure(cam, state["mode"])
-            picam2 = cam
+            with _mode_lock:
+                picam2 = cam
+                try:
+                    if calibration:
+                        apply_controls({
+                            "red_gain": calibration["red_gain"],
+                            "blue_gain": calibration["blue_gain"],
+                        })
+                except Exception:
+                    picam2 = None
+                    raise
             camera_error, camera_list = None, []
             print(f"Modes offered: {available_modes}", flush=True)
             # What this sensor offers: answers "why did that control not take", and mono vs colour.

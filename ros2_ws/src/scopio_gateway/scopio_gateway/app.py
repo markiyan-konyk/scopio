@@ -109,6 +109,11 @@ async def white_balance():
     return await camera_proxy.forward("POST", "/white_balance", json_body={})
 
 
+@app.post("/api/v1/camera/calibrate", dependencies=[Depends(require_api_key)])
+async def calibrate_camera():
+    return await camera_proxy.forward("POST", "/calibrate", json_body={})
+
+
 @app.get("/api/v1/camera/focus", dependencies=[Depends(require_api_key)])
 async def camera_focus():
     return await camera_proxy.forward("GET", "/focus")

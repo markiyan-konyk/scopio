@@ -14,6 +14,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY pi_camera_server.py /app/pi_camera_server.py
+COPY flat_field.py /app/flat_field.py
 
 # Loopback-only by default; the API gateway is the authenticated front door.
 ENV CAM_HOST=127.0.0.1 CAM_PORT=8081

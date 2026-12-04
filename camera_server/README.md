@@ -27,6 +27,7 @@ On `http://127.0.0.1:8081`. There is **no authentication**: this server must nev
 | `POST /controls` | Set settings from a partial JSON body; returns the new settings | 200 |
 | `POST /mode` | `{"mode": "detail"}` or `{"mode": "fast"}` | 200, or **400** if refused |
 | `POST /white_balance` | One-shot auto white balance, then lock the measured gains; returns them | 200, or **409** if refused |
+| `POST /calibrate` | Capture an IMX219 blank field, apply lens shading, lock white balance, and save the calibration | 200 with the gains, or **409** if refused |
 | `GET /focus` | `{"metric": …}`: the size in bytes of the newest JPEG. A sharper image compresses less. | 200 |
 
 Every endpoint answers **503** until the sensor is open, with a body that says why (see [Before the sensor opens](#before-the-sensor-opens)). An unknown path is 404. A handler that raises answers 500 with the error, instead of dropping the connection.
@@ -54,6 +55,13 @@ Every endpoint answers **503** until the sensor is open, with a body that says w
 - Controls this sensor does not advertise are dropped, with one log line. A monochrome sensor has no colour gains or white balance. Without this, one unknown key made picamera2 reject the whole request.
 
 **`POST /white_balance`** turns auto white balance on, waits about 1.2 s, reads the gains libcamera chose and locks them as manual gains, so they do not drift. It answers 409 on a monochrome sensor.
+
+**`POST /calibrate`** expects a uniformly illuminated blank field and targets
+the Pi 4 with the IMX219. It interrupts MJPEG briefly to capture a full-resolution
+raw frame and reload libcamera tuning. The gateway exposes this operation at
+`POST /api/v1/camera/calibrate`. Compose sets `CAM_CALIBRATION_PATH` to a file
+in its persistent camera volume. For a host installation, set that variable to
+a file in an existing directory writable by the service.
 
 ## Sensor modes
 

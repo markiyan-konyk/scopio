@@ -74,6 +74,22 @@ From a laptop, open `http://<pi-ip>:8000/docs` in a browser.
 
 Now give the URL `http://<pi-ip>:8000` and the key to an app in [scopio-apps](https://github.com/markiyan-konyk/scopio-apps).
 
+## Camera calibration
+
+Flat-field calibration targets a Raspberry Pi 4 with Camera Module V2 (IMX219).
+Rebuild the camera server and gateway, and use a version of `scopio-apps`
+with the **Calibrate Camera** button.
+
+1. Put a uniformly illuminated blank field in view under your usual imaging illumination.
+2. Click **Calibrate Camera** and wait for the result. The live preview may pause
+   while the camera reloads its tuning.
+3. Compare brightness and colour from the center to the corners.
+
+Calibration applies lens-shading correction and locks white balance. The
+**White Balance** button adjusts the overall red and blue gains independently.
+Docker Compose retains the last successful calibration in the
+`camera_calibration` volume. Live validation on the Pi is pending.
+
 ## Updating
 
 On the Pi, in `scopio/ros2_ws`:

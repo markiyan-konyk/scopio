@@ -48,11 +48,13 @@ services:
     volumes:
       - /run/udev:/run/udev:ro
       - /dev:/dev                  # so a camera that appears later is visible
+      - camera_calibration:/var/lib/scopio-camera
     environment:
       - CAM_HOST=127.0.0.1         # loopback ONLY -- the gateway is the door
       - CAM_PORT=8081
       - CAM_W=${CAM_W:-640}
       - CAM_H=${CAM_H:-480}
+      - CAM_CALIBRATION_PATH=/var/lib/scopio-camera/calibration.json
 
   gateway:
     # Reuses the image scopio builds (a second build: built it twice in parallel); the tag is local only.
@@ -72,3 +74,6 @@ services:
       - SCOPIO_GATEWAY_PORT=8000
       - CAMERA_URL=http://127.0.0.1:8081
     command: ros2 run scopio_gateway gateway
+
+volumes:
+  camera_calibration:
