@@ -21,6 +21,8 @@ async def _lifespan(_app):
 
 app = FastAPI(
     lifespan=_lifespan,
+    # Avoid the OpenTelemetry logger API mismatch in the gateway image.
+    telemetry={"logs": False},
     title="SCOPIO Microscope API",
     version="1.0",
     description=(
