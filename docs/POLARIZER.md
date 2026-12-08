@@ -1,6 +1,6 @@
 # Polarizer control
 
-The stage node owns all four Sangaboard motors when this feature is enabled. The fourth motor drives the polarizer. A Linux IIO ADC reads the PHS21 wiper so the controller can measure the angle after each short motor movement. This requires Sangaboard firmware with four-motor support.
+The stage node discovers the ADS1115 and reads the PHS21 wiper through Linux IIO. Once valid calibration is configured, the node enables the fourth Sangaboard motor to drive the polarizer and checks the angle after each short motor movement. Motion requires Sangaboard firmware with four-motor support.
 
 ## Wire and measure the calibrated arc
 
@@ -10,7 +10,7 @@ The stage node owns all four Sangaboard motors when this feature is enabled. The
 4. In [params.yaml](../ros2_ws/src/scopio_microscope/config/params.yaml), set `polarizer_adc_path: "auto"` to discover ADS1115 AIN0. Auto detection needs a single matching IIO input. If the Pi has multiple matching inputs or uses another ADC, set the explicit raw input path. Set `polarizer_start_counts` and `polarizer_end_counts` to the corresponding measured readings. The readings may increase or decrease. Set `polarizer_span_deg` to the measured positive separation and `polarizer_steps_per_deg` to the motor steps per degree at the polarizer, including the gear ratio and coupling. Use a positive sign when positive motor steps move toward the end count and a negative sign otherwise. Start near the middle of the arc and verify with a small jog. The motor scale sets the size of each correction. The measured ADC slope sets the reported degrees.
 5. Rebuild and restart the SCOPIO stack with `docker compose up -d --build` from `ros2_ws`. Read the ADC angle and verify that ordinary XYZ jogs still work. On clean shutdown SCOPIO requests three-motor mode. If the process is terminated abruptly and firmware retains four-motor mode, power-cycle the controller before returning to a three-motor configuration.
 
-In auto mode, `docker compose logs scopio` shows the detected input or the discovery error. Reads check for the device again, so a change to its `iio:device` number needs no config edit.
+SCOPIO defaults to auto mode. `docker compose logs scopio` shows the detected input or the discovery error. Reads check for the device again, so a change to its `iio:device` number needs no config edit. Before calibration, **Read angle** displays raw ADC counts and motion is disabled. ROS reports `calibrated_deg` as NaN and the HTTP gateway returns it as `null`. Set `polarizer_adc_path: ""` to disable the service.
 
 ## Manual control and optical zero
 

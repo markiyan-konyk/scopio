@@ -4,7 +4,7 @@ from pathlib import Path
 from time import monotonic
 from unittest.mock import Mock, patch
 
-from scopio_microscope.polarizer import PolarizerCalibration
+from scopio_microscope.polarizer import PolarizerCalibration, adc_input, read_adc_counts
 
 
 class Ads1115DiscoveryTest(unittest.TestCase):
@@ -28,16 +28,22 @@ class Ads1115DiscoveryTest(unittest.TestCase):
         self.add_device(0, "unrelated")
         self.add_device(1, "ads1115", "in_voltage0-voltage1_raw")
         adc = self.add_device(4, "ads1115")
-        self.assertEqual(self.calibration.adc_input(), adc / "in_voltage0_raw")
+        self.assertEqual(adc_input("auto"), adc / "in_voltage0_raw")
         self.assertEqual(self.calibration.read(), (3000, 50.0))
         renumbered = adc.rename(self.devices / "device7")
-        self.assertEqual(self.calibration.adc_input(), renumbered / "in_voltage0_raw")
+        self.assertEqual(adc_input("auto"), renumbered / "in_voltage0_raw")
 
     def test_missing_adc_then_legacy_name_appears(self):
         with self.assertRaisesRegex(RuntimeError, "AIN0 not found"):
-            self.calibration.read()
+            read_adc_counts("auto")
         self.add_device(2, "ads1015")
-        self.assertEqual(self.calibration.read(), (3000, 50.0))
+        self.assertEqual(read_adc_counts("auto"), 3000)
+
+    def test_raw_counts_do_not_require_motor_calibration(self):
+        self.add_device(0, "ads1115")
+        with self.assertRaisesRegex(ValueError, "measured polarizer"):
+            PolarizerCalibration("auto", 0, 0, 0.0, 0.0)
+        self.assertEqual(read_adc_counts("auto"), 3000)
 
     def test_multiple_matching_inputs_require_an_explicit_path(self):
         self.add_device(1, "ads1115")

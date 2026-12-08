@@ -16,7 +16,7 @@ from scopio_interfaces.msg import Calibration, StagePosition
 from scopio_interfaces.srv import MoveAbs, PolarizerControl, StageJog
 from scopio_interfaces.action import MoveStagePath, ScanRegion
 
-from .polarizer import PolarizerCalibration
+from .polarizer import PolarizerCalibration, adc_input, read_adc_counts
 
 
 # A v0.5 HAT talks over the header UART with no USB id, so auto-detection can never find it.
@@ -50,7 +50,7 @@ class StageNode(Node):
         self.declare_parameter("step_x", 40)
         self.declare_parameter("step_y", 40)
         self.declare_parameter("step_z", 40)
-        self.declare_parameter("polarizer_adc_path", "")
+        self.declare_parameter("polarizer_adc_path", "auto")
         self.declare_parameter("polarizer_start_counts", 0)
         self.declare_parameter("polarizer_end_counts", 0)
         self.declare_parameter("polarizer_span_deg", 0.0)
@@ -66,16 +66,19 @@ class StageNode(Node):
         self._polarizer_zero = None
         self._camera_frame_ready = threading.Condition()
         self._camera_frame = None
-        adc_path = self.get_parameter("polarizer_adc_path").value
-        if adc_path:
-            self.polarizer = PolarizerCalibration(
-                adc_path, self.get_parameter("polarizer_start_counts").value,
-                self.get_parameter("polarizer_end_counts").value,
-                self.get_parameter("polarizer_span_deg").value,
-                self.get_parameter("polarizer_steps_per_deg").value)
-            if adc_path == "auto":
+        self.polarizer_adc_path = self.get_parameter("polarizer_adc_path").value
+        if self.polarizer_adc_path:
+            try:
+                self.polarizer = PolarizerCalibration(
+                    self.polarizer_adc_path, self.get_parameter("polarizer_start_counts").value,
+                    self.get_parameter("polarizer_end_counts").value,
+                    self.get_parameter("polarizer_span_deg").value,
+                    self.get_parameter("polarizer_steps_per_deg").value)
+            except ValueError as exc:
+                self.get_logger().info(f"Polarizer raw readback only: {exc}")
+            if self.polarizer_adc_path == "auto":
                 try:
-                    channel = self.polarizer.adc_input()
+                    channel = adc_input(self.polarizer_adc_path)
                 except (OSError, RuntimeError) as exc:
                     self.get_logger().warning(f"Polarizer ADC discovery: {exc}")
                 else:
@@ -98,6 +101,7 @@ class StageNode(Node):
         cb = ReentrantCallbackGroup()
         if self.polarizer:
             self.create_subscription(CompressedImage, "image/compressed", self._on_camera_frame, 1)
+        if self.polarizer_adc_path:
             self.create_service(PolarizerControl, "polarizer/control", self._on_polarizer,
                                 callback_group=cb)
         self.create_service(StageJog, "stage/jog", self._on_jog, callback_group=cb)
@@ -227,6 +231,14 @@ class StageNode(Node):
             deadline = time.monotonic() + 90
             if operation not in ("read", "jog", "move", "zero"):
                 raise ValueError("Use read, jog, move, or zero")
+            if self.polarizer is None:
+                if operation != "read":
+                    raise RuntimeError("Set the measured polarizer calibration before moving the motor")
+                response.adc_counts = read_adc_counts(self.polarizer_adc_path)
+                response.calibrated_deg = float("nan")
+                response.success = True
+                response.message = "Set the measured polarizer calibration to enable motion"
+                return response
             if operation != "read" and self.sb is None:
                 raise RuntimeError("Sangaboard unavailable")
             if operation == "jog":

@@ -29,6 +29,15 @@ def find_ads1115_ain0():
     return matches[0]
 
 
+def adc_input(adc_path):
+    return find_ads1115_ain0() if adc_path == "auto" else Path(adc_path)
+
+
+def read_adc_counts(adc_path):
+    channel = adc_input(adc_path)
+    return median(int(channel.read_text()) for _ in range(3))
+
+
 @dataclass(frozen=True)
 class PolarizerCalibration:
     adc_path: str
@@ -43,12 +52,8 @@ class PolarizerCalibration:
                 or not 1 <= abs(self.steps_per_deg) <= 1000):
             raise ValueError("Set measured polarizer counts, span and signed steps per degree")
 
-    def adc_input(self):
-        return find_ads1115_ain0() if self.adc_path == "auto" else Path(self.adc_path)
-
     def read(self):
-        channel = self.adc_input()
-        counts = median(int(channel.read_text()) for _ in range(3))
+        counts = read_adc_counts(self.adc_path)
         angle = (counts - self.start_counts) * self.span_deg / (self.end_counts - self.start_counts)
         return counts, angle
 
