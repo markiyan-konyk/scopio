@@ -17,6 +17,7 @@ from scopio_interfaces.srv import MoveAbs, PolarizerControl, StageJog
 from scopio_interfaces.action import MoveStagePath, ScanRegion
 
 from .polarizer import PolarizerCalibration, adc_input, read_adc_counts
+from .polarizer_sweep import sweep_optical_arc
 
 
 # A v0.5 HAT talks over the header UART with no USB id, so auto-detection can never find it.
@@ -66,6 +67,10 @@ class StageNode(Node):
         self._polarizer_zero = None
         self._camera_frame_ready = threading.Condition()
         self._camera_frame = None
+        self._polarizer_sweep_lock = threading.Lock()
+        self._polarizer_sweep_stop = threading.Event()
+        self._polarizer_sweep_thread = None
+        self._polarizer_sweep_result = (True, "")
         self.polarizer_adc_path = self.get_parameter("polarizer_adc_path").value
         if self.polarizer_adc_path:
             try:
@@ -99,9 +104,8 @@ class StageNode(Node):
         self.create_timer(1.0 / rate, self._publish_position)
 
         cb = ReentrantCallbackGroup()
-        if self.polarizer:
-            self.create_subscription(CompressedImage, "image/compressed", self._on_camera_frame, 1)
         if self.polarizer_adc_path:
+            self.create_subscription(CompressedImage, "image/compressed", self._on_camera_frame, 1)
             self.create_service(PolarizerControl, "polarizer/control", self._on_polarizer,
                                 callback_group=cb)
         self.create_service(StageJog, "stage/jog", self._on_jog, callback_group=cb)
@@ -223,11 +227,18 @@ class StageNode(Node):
         return float(np.median(levels))
 
     def _on_polarizer(self, request, response):
+        operation = request.operation
+        if operation in ("calibrate", "calibration_status", "cancel_calibration"):
+            return self._manage_polarizer_sweep(operation, response)
+        if operation == "read" and self._polarizer_sweep_active():
+            self._manage_polarizer_sweep("calibration_status", response)
+            if response.calibrating:
+                return response
+            response.success = False
         if not self._lock.acquire(blocking=False):
             response.message = "Stage or polarizer is busy"
             return response
         try:
-            operation = request.operation
             deadline = time.monotonic() + 90
             if operation not in ("read", "jog", "move", "zero"):
                 raise ValueError("Use read, jog, move, or zero")
@@ -237,7 +248,7 @@ class StageNode(Node):
                 response.adc_counts = read_adc_counts(self.polarizer_adc_path)
                 response.calibrated_deg = float("nan")
                 response.success = True
-                response.message = "Set the measured polarizer calibration to enable motion"
+                response.message = "Run Auto-calibrate to enable motion"
                 return response
             if operation != "read" and self.sb is None:
                 raise RuntimeError("Sangaboard unavailable")
@@ -264,6 +275,77 @@ class StageNode(Node):
         finally:
             self._lock.release()
         return response
+
+    def _manage_polarizer_sweep(self, operation, response):
+        with self._polarizer_sweep_lock:
+            active = self._polarizer_sweep_active()
+            if operation == "calibrate":
+                if not active:
+                    self._polarizer_sweep_stop.clear()
+                    self._polarizer_sweep_result = (True, "Sweeping for optical calibration")
+                    self._polarizer_sweep_thread = threading.Thread(target=self._run_polarizer_sweep)
+                    self._polarizer_sweep_thread.start()
+                active = True
+            elif operation == "cancel_calibration" and active:
+                self._polarizer_sweep_stop.set()
+                self._polarizer_sweep_result = (True, "Stopping calibration")
+            response.calibrating = bool(active)
+            response.success, response.message = self._polarizer_sweep_result
+        return response
+
+    def _polarizer_sweep_active(self):
+        worker = self._polarizer_sweep_thread
+        return worker is not None and worker.is_alive()
+
+    def _run_polarizer_sweep(self):
+        def step(steps):
+            if self._polarizer_sweep_stop.is_set():
+                raise RuntimeError("Polarizer calibration stopped")
+            self._step_polarizer(steps)
+
+        if not self._lock.acquire(blocking=False):
+            with self._polarizer_sweep_lock:
+                self._polarizer_sweep_result = (False, "Stage or polarizer is busy")
+            return
+        attempted_mode_change = False
+        try:
+            if self.sb is None:
+                raise RuntimeError("Sangaboard unavailable")
+            if self.polarizer is None:
+                # Confirm the sensor before changing controller mode.
+                read_adc_counts(self.polarizer_adc_path)
+                attempted_mode_change = True
+                self.sb.query("n_motors 4")
+                self._four_motor_position()
+            deadline = time.monotonic() + 600
+            calibration, zero = sweep_optical_arc(
+                self.polarizer_adc_path, step, self._polarizer_brightness, deadline)
+            with self._polarizer_sweep_lock:
+                self._polarizer_sweep_result = (True, "Returning to the optical minimum")
+            calibration.move(zero, step, deadline)
+            if self._polarizer_sweep_stop.is_set():
+                raise RuntimeError("Polarizer calibration stopped")
+            self.polarizer = calibration
+            self._polarizer_zero = zero
+            result = (True, "Polarizer calibrated and optical zero set")
+        except Exception as exc:
+            result = (False, str(exc))
+            if attempted_mode_change and self.sb is not None:
+                try:
+                    self.sb.query("n_motors 3")
+                    if len(tuple(int(v) for v in self.sb.query("p?").split())) != 3:
+                        raise RuntimeError("Sangaboard did not restore three-motor mode")
+                except Exception as restore_error:
+                    self.get_logger().error(f"Could not restore three-motor mode: {restore_error}")
+                    board, self.sb = self.sb, None
+                    try:
+                        board.close()
+                    except Exception as close_error:
+                        self.get_logger().warning(f"Could not close Sangaboard: {close_error}")
+        finally:
+            self._lock.release()
+        with self._polarizer_sweep_lock:
+            self._polarizer_sweep_result = result
 
     def _note_failure(self, exc):
         """Count a failed move; MAX_FAILURES in a row drop the board so the retry timer reopens it."""
@@ -331,6 +413,8 @@ class StageNode(Node):
 
     def _move_rel(self, dx, dy, dz):
         """Move by a relative displacement (steps) and track absolute position."""
+        if self._polarizer_sweep_active():
+            raise RuntimeError("XYZ moves are paused during polarizer calibration")
         with self._lock:
             # Checked under the lock, so a retry-connect cannot swap the board in between.
             if self.sb is None:
@@ -350,6 +434,8 @@ class StageNode(Node):
 
     def _move_abs(self, x, y, z):
         # Delta inside the lock: a jog landing between read and move would be lost for good (open-loop).
+        if self._polarizer_sweep_active():
+            raise RuntimeError("XYZ moves are paused during polarizer calibration")
         with self._lock:
             self._move_rel(x - self.position["x"], y - self.position["y"],
                            z - self.position["z"])
@@ -429,6 +515,9 @@ class StageNode(Node):
         return result
 
     def destroy_node(self):
+        self._polarizer_sweep_stop.set()
+        if self._polarizer_sweep_thread is not None:
+            self._polarizer_sweep_thread.join()
         try:
             if self.sb is not None and hasattr(self.sb, "close"):
                 try:

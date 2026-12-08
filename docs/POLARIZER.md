@@ -1,16 +1,24 @@
 # Polarizer control
 
-The stage node discovers the ADS1115 and reads the PHS21 wiper through Linux IIO. Once valid calibration is configured, the node enables the fourth Sangaboard motor to drive the polarizer and checks the angle after each short motor movement. Motion requires Sangaboard firmware with four-motor support.
+The stage node discovers the ADS1115 and reads the PHS21 wiper through Linux IIO. It enables the fourth Sangaboard motor for automatic calibration or when a manual calibration is configured. Motion requires Sangaboard firmware with four-motor support.
 
-## Wire and measure the calibrated arc
+## Wiring and automatic calibration
 
 1. Connect the 28BYJ-48 to the fourth Sangaboard motor output. The PHS21 is mechanically coupled to the polarizer.
 2. For a Raspberry Pi with an ADS1115, power the ADC module at 3.3 V, share ground with the Pi, and connect SDA and SCL to the Pi I²C bus. Connect PHS21 terminal 1 to ground, terminal 3 to 3.3 V, and terminal 2 (wiper) to ADS1115 AIN0. For an ADS1115 at address 0x48, enable I²C and add `dtoverlay=ads1115,cha_enable,cha_cfg=4,cha_gain=1` to the Pi boot configuration. After reboot, locate the ADS1115 under `/sys/bus/iio/devices/` and confirm that reading its `in_voltage0_raw` file responds to rotation. The IIO path must be readable inside the SCOPIO container. See the [Pi overlay reference](https://github.com/raspberrypi/firmware/blob/master/boot/overlays/README) and [PHS21 datasheet](https://www.ttelectronics.com/TTElectronics/media/ProductFiles/Datasheet/PHS21.pdf).
-3. With the drive disconnected if necessary, set and measure two polarizer positions using a marked reference or protractor. Pick endpoints inside the smooth, monotonic part of the wiper travel, with margin before any sensor dead zone or mechanical limit. Check intermediate readings for monotonicity. The PHS21 specifies a 300° ±10° electrical arc. Measure the installed mechanism's usable travel and use the actual angular separation.
-4. In [params.yaml](../ros2_ws/src/scopio_microscope/config/params.yaml), set `polarizer_adc_path: "auto"` to discover ADS1115 AIN0. Auto detection needs a single matching IIO input. If the Pi has multiple matching inputs or uses another ADC, set the explicit raw input path. Set `polarizer_start_counts` and `polarizer_end_counts` to the corresponding measured readings. The readings may increase or decrease. Set `polarizer_span_deg` to the measured positive separation and `polarizer_steps_per_deg` to the motor steps per degree at the polarizer, including the gear ratio and coupling. Use a positive sign when positive motor steps move toward the end count and a negative sign otherwise. Start near the middle of the arc and verify with a small jog. The motor scale sets the size of each correction. The measured ADC slope sets the reported degrees.
-5. Rebuild and restart the SCOPIO stack with `docker compose up -d --build` from `ros2_ws`. Read the ADC angle and verify that ordinary XYZ jogs still work. On clean shutdown SCOPIO requests three-motor mode. If the process is terminated abruptly and firmware retains four-motor mode, power-cycle the controller before returning to a three-motor configuration.
+3. Rebuild and restart the SCOPIO stack with `docker compose up -d --build` from `ros2_ws` and use the updated UI. **Read angle** should show raw ADC counts. With the continuous-rotation assembly, a fixed analyzer, clear field, and fixed exposure and gain, click **Auto-calibrate**.
 
-SCOPIO defaults to auto mode. `docker compose logs scopio` shows the detected input or the discovery error. Reads check for the device again, so a change to its `iio:device` number needs no config edit. Before calibration, **Read angle** displays raw ADC counts and motion is disabled. ROS reports `calibrated_deg` as NaN and the HTTP gateway returns it as `null`. Set `polarizer_adc_path: ""` to disable the service.
+The sweep fits the measured intensity to [Malus's law](https://openstax.org/books/university-physics-volume-3/pages/1-7-polarization) on a continuous part of the ADC travel. The fit needs a maximum and a minimum inside the sampled arc. It derives the degree scale, estimates the motor steps per degree, and returns to the optical minimum. Movement commands then use the measured arc and the optical zero for the current stage session. **Stop calibration** interrupts the sweep between motor bursts. XYZ moves are paused during calibration. The sweep is bounded by ten minutes and 400,000 motor steps.
+
+The PHS21 rotates mechanically through 360°, with a specified electrical angle of 300° ±10°. Calibration may pass through the electrical gap while looking for a usable arc. Subsequent angle commands stay within the fitted arc.
+
+## Manual calibration
+
+1. With the drive disconnected if necessary, set and measure two polarizer positions using a marked reference or protractor. Pick endpoints inside the smooth, monotonic part of the wiper travel, with margin before any sensor dead zone or mechanical limit. Check intermediate readings for monotonicity. Use the measured angular separation.
+2. In [params.yaml](../ros2_ws/src/scopio_microscope/config/params.yaml), set `polarizer_adc_path: "auto"` to discover ADS1115 AIN0. Auto detection needs a single matching IIO input. If the Pi has multiple matching inputs or uses another ADC, set the explicit raw input path. Set `polarizer_start_counts` and `polarizer_end_counts` to the corresponding measured readings. The readings may increase or decrease. Set `polarizer_span_deg` to the measured positive separation and `polarizer_steps_per_deg` to the motor steps per degree at the polarizer, including the gear ratio and coupling. Use a positive sign when positive motor steps move toward the end count and a negative sign otherwise. Start near the middle of the arc and verify with a small jog. The motor scale sets the size of each correction. The measured ADC slope sets the reported degrees.
+3. Rebuild and restart the SCOPIO stack with `docker compose up -d --build` from `ros2_ws`. Read the ADC angle and verify that ordinary XYZ jogs still work. On clean shutdown SCOPIO requests three-motor mode. If the process is terminated abruptly and firmware retains four-motor mode, power-cycle the controller before returning to a three-motor configuration.
+
+SCOPIO defaults to ADC discovery. `docker compose logs scopio` shows the detected input or the discovery error. Reads check for the device again, so a change to its `iio:device` number needs no config edit. Before calibration, **Read angle** displays raw ADC counts and only the calibration sweep can move the polarizer. ROS reports `calibrated_deg` as NaN and the HTTP gateway returns it as `null`. Set `polarizer_adc_path: ""` to disable the service.
 
 ## Manual control and optical zero
 
@@ -21,6 +29,7 @@ Use the authenticated [gateway service endpoint](API.md) at `POST /api/v1/servic
 | Read | `{"operation":"read"}` | Returns raw ADC counts, degrees from the calibration start, and the optical-relative angle when zeroed. |
 | Jog | `{"operation":"jog","angle_deg":2}` | Moves relative to the current measured position. Use a negative angle to reverse. |
 | Find optical zero | `{"operation":"zero","start_deg":30,"end_deg":100}` | Sweeps a calibrated interval, refines its darkest point, and returns there. |
+| Auto-calibrate | `{"operation":"calibrate"}` | Starts a background sweep. Query `calibration_status` until `calibrating` is false. Send `cancel_calibration` to stop it. |
 | Move to angle | `{"operation":"move","angle_deg":45}` | Moves to 45° relative to the optical zero, if it lies inside the calibrated arc. |
 
 For example, from a ROS 2 shell with the SCOPIO workspace sourced:

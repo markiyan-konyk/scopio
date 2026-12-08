@@ -68,6 +68,7 @@ class PolarizerCalibration:
         tolerance = max(0.35, 1 / abs(self.steps_per_deg),
                         2 * self.span_deg / abs(self.end_counts - self.start_counts))
         burst_limit = min(64, int(5 * abs(self.steps_per_deg)))
+        stall_limit = max(128, 2 * abs(self.steps_per_deg))
         self.check_target(angle)
         while abs(target - angle) > tolerance:
             if monotonic() >= deadline:
@@ -84,7 +85,7 @@ class PolarizerCalibration:
                 raise RuntimeError("Polarizer moved in the wrong direction. Check motor sign and ADC arc")
             noise = self.span_deg / abs(self.end_counts - self.start_counts)
             stalled_steps = 0 if progress > noise else stalled_steps + abs(steps)
-            if stalled_steps >= 128:
+            if stalled_steps >= stall_limit:
                 raise RuntimeError("Polarizer feedback stalled. Check the motor, coupling and ADC")
             angle = measured
         return angle
