@@ -10,10 +10,13 @@ from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, DurabilityPolicy, HistoryPolicy
+from sensor_msgs.msg import CompressedImage
 
 from scopio_interfaces.msg import Calibration, StagePosition
-from scopio_interfaces.srv import MoveAbs, StageJog
+from scopio_interfaces.srv import MoveAbs, PolarizerControl, StageJog
 from scopio_interfaces.action import MoveStagePath, ScanRegion
+
+from .polarizer import PolarizerCalibration
 
 
 # A v0.5 HAT talks over the header UART with no USB id, so auto-detection can never find it.
@@ -47,6 +50,11 @@ class StageNode(Node):
         self.declare_parameter("step_x", 40)
         self.declare_parameter("step_y", 40)
         self.declare_parameter("step_z", 40)
+        self.declare_parameter("polarizer_adc_path", "")
+        self.declare_parameter("polarizer_start_counts", 0)
+        self.declare_parameter("polarizer_end_counts", 0)
+        self.declare_parameter("polarizer_span_deg", 0.0)
+        self.declare_parameter("polarizer_steps_per_deg", 0.0)
 
         # One lock for the session and the moves: never swap the board out mid-move.
         self._lock = threading.RLock()
@@ -54,6 +62,17 @@ class StageNode(Node):
         self._failures = 0                          # consecutive failed moves
         self.position = {"x": 0, "y": 0, "z": 0}   # open-loop, origin at startup
         self.steps_per_um = {"x": 1.0, "y": 1.0, "z": 1.0}  # from calibration topic
+        self.polarizer = None
+        self._polarizer_zero = None
+        self._camera_frame_ready = threading.Condition()
+        self._camera_frame = None
+        adc_path = self.get_parameter("polarizer_adc_path").value
+        if adc_path:
+            self.polarizer = PolarizerCalibration(
+                adc_path, self.get_parameter("polarizer_start_counts").value,
+                self.get_parameter("polarizer_end_counts").value,
+                self.get_parameter("polarizer_span_deg").value,
+                self.get_parameter("polarizer_steps_per_deg").value)
 
         self._connect()
         # Retry, so a stage plugged in after launch comes up.
@@ -70,6 +89,10 @@ class StageNode(Node):
         self.create_timer(1.0 / rate, self._publish_position)
 
         cb = ReentrantCallbackGroup()
+        if self.polarizer:
+            self.create_subscription(CompressedImage, "image/compressed", self._on_camera_frame, 1)
+            self.create_service(PolarizerControl, "polarizer/control", self._on_polarizer,
+                                callback_group=cb)
         self.create_service(StageJog, "stage/jog", self._on_jog, callback_group=cb)
         self.create_service(MoveAbs, "stage/move_abs", self._on_move_abs, callback_group=cb)
         self._move_server = ActionServer(
@@ -100,9 +123,19 @@ class StageNode(Node):
                 try:
                     from sangaboard import Sangaboard
                     self.sb = Sangaboard(candidate) if candidate else Sangaboard()
+                    if self.polarizer:
+                        self.sb.query("n_motors 4")
+                        self._four_motor_position()
                     opened = candidate or "<auto-detected>"
                     break
                 except Exception as exc:
+                    if self.sb is not None:
+                        try:
+                            self.sb.close()
+                        except Exception as close_error:
+                            self.get_logger().warning(f"Could not close Sangaboard: {close_error}")
+                        finally:
+                            self.sb = None
                     attempts.append(f"{candidate or '<auto-detection>'}: "
                                     f"{type(exc).__name__}: {exc}")
             else:
@@ -123,6 +156,95 @@ class StageNode(Node):
     def _retry_connect(self):
         if self.sb is None:
             self._connect()
+
+    def _four_motor_position(self):
+        try:
+            position = tuple(int(value) for value in self.sb.query("p?").split())
+        except ValueError as exc:
+            raise RuntimeError("Invalid four-axis Sangaboard position reply") from exc
+        if len(position) != 4:
+            raise RuntimeError("Sangaboard firmware did not enable the fourth motor")
+        return position
+
+    def _move_four(self, dx, dy, dz, polarizer_steps):
+        before = self._four_motor_position()
+        self.sb.query(f"mr {dx} {dy} {dz} {polarizer_steps}")
+        after = self._four_motor_position()
+        expected = tuple(a + b for a, b in zip(before, (dx, dy, dz, polarizer_steps)))
+        if after != expected:
+            raise RuntimeError("Sangaboard did not confirm the requested four-axis move")
+
+    def _step_polarizer(self, steps):
+        try:
+            self._move_four(0, 0, 0, steps)
+        except Exception as exc:
+            self._note_failure(exc)
+            raise
+        self._failures = 0
+        time.sleep(0.05)  # Allow vibration and the ADC input to settle.
+
+    def _on_camera_frame(self, frame):
+        with self._camera_frame_ready:
+            self._camera_frame = (time.monotonic(), frame)
+            self._camera_frame_ready.notify()
+
+    def _polarizer_brightness(self, deadline):
+        import cv2
+        import numpy as np
+
+        settled = time.monotonic() + 0.2
+        frame_deadline = min(deadline, settled + 2.0)
+        levels = []
+        for _ in range(3):
+            with self._camera_frame_ready:
+                fresh = self._camera_frame_ready.wait_for(
+                    lambda: self._camera_frame and self._camera_frame[0] > settled,
+                    timeout=max(0, frame_deadline - time.monotonic()))
+                if not fresh:
+                    raise RuntimeError("Timed out waiting for fresh microscope camera frames")
+                settled, frame = self._camera_frame
+            image = cv2.imdecode(np.frombuffer(frame.data, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+            if image is None:
+                raise RuntimeError("Could not decode microscope camera frame")
+            height, width = image.shape
+            levels.append(float(image[height // 4:height - height // 4,
+                                      width // 4:width - width // 4].mean()))
+        return float(np.median(levels))
+
+    def _on_polarizer(self, request, response):
+        if not self._lock.acquire(blocking=False):
+            response.message = "Stage or polarizer is busy"
+            return response
+        try:
+            operation = request.operation
+            deadline = time.monotonic() + 90
+            if operation not in ("read", "jog", "move", "zero"):
+                raise ValueError("Use read, jog, move, or zero")
+            if operation != "read" and self.sb is None:
+                raise RuntimeError("Sangaboard unavailable")
+            if operation == "jog":
+                _, current = self.polarizer.read()
+                self.polarizer.move(current + request.angle_deg, self._step_polarizer, deadline)
+            elif operation == "move":
+                if self._polarizer_zero is None:
+                    raise RuntimeError("Find optical zero before commanding an absolute angle")
+                self.polarizer.move(self._polarizer_zero + request.angle_deg,
+                                    self._step_polarizer, deadline)
+            elif operation == "zero":
+                self._polarizer_zero = self.polarizer.find_zero(
+                    request.start_deg, request.end_deg, self._step_polarizer,
+                    self._polarizer_brightness, deadline)
+            response.adc_counts, response.calibrated_deg = self.polarizer.read()
+            response.zeroed = self._polarizer_zero is not None
+            if response.zeroed:
+                response.angle_deg = response.calibrated_deg - self._polarizer_zero
+            response.success = True
+            response.message = "ok"
+        except Exception as exc:
+            response.message = str(exc)
+        finally:
+            self._lock.release()
+        return response
 
     def _note_failure(self, exc):
         """Count a failed move; MAX_FAILURES in a row drop the board so the retry timer reopens it."""
@@ -195,7 +317,10 @@ class StageNode(Node):
             if self.sb is None:
                 raise RuntimeError("Sangaboard unavailable")
             try:
-                self.sb.move_rel([int(dx), int(dy), int(dz)])
+                if self.polarizer:
+                    self._move_four(int(dx), int(dy), int(dz), 0)
+                else:
+                    self.sb.move_rel([int(dx), int(dy), int(dz)])
             except Exception as exc:
                 self._note_failure(exc)
                 raise
@@ -287,7 +412,11 @@ class StageNode(Node):
     def destroy_node(self):
         try:
             if self.sb is not None and hasattr(self.sb, "close"):
-                self.sb.close()
+                try:
+                    if self.polarizer:
+                        self.sb.query("n_motors 3")
+                finally:
+                    self.sb.close()
         except Exception:
             pass
         super().destroy_node()
@@ -296,7 +425,7 @@ class StageNode(Node):
 def main(args=None):
     rclpy.init(args=args)
     node = StageNode()
-    executor = MultiThreadedExecutor()
+    executor = MultiThreadedExecutor(num_threads=4) if node.polarizer else MultiThreadedExecutor()
     executor.add_node(node)
     try:
         executor.spin()

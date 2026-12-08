@@ -29,6 +29,7 @@ flowchart LR
 ## What it controls
 
 - **Stage:** OpenFlexure XYZ stage on a Sangaboard (USB, or the v0.5 HAT on the GPIO header).
+- **Optional polarizer:** fourth Sangaboard motor with PHS21 feedback and camera-based optical zero. See the [setup and control guide](docs/POLARIZER.md).
 - **Camera:** the Raspberry Pi camera on the CSI port, as live MJPEG video plus controls.
 - **Galvo mirrors:** two axes driven by a Rigol DG1022Z arbitrary-waveform generator.
 - **Sample temperature:** a Wavelength Electronics TC10 LAB controller.

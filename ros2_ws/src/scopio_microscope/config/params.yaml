@@ -15,6 +15,11 @@
     step_x: 40               # declared but unused by the node
     step_y: 40
     step_z: 40
+    polarizer_adc_path: ""  # empty disables polarizer control
+    polarizer_start_counts: 0
+    polarizer_end_counts: 0
+    polarizer_span_deg: 0.0
+    polarizer_steps_per_deg: 0.0
 
 /scopio/galvo_node:
   ros__parameters:

@@ -19,6 +19,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/Calibration.msg"
   # ---- Services ----
   "srv/StageJog.srv"
+  "srv/PolarizerControl.srv"
   "srv/MoveAbs.srv"
   "srv/SetCameraControls.srv"
   "srv/SetFramerate.srv"
