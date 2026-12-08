@@ -7,6 +7,28 @@ from statistics import median
 from time import monotonic
 
 
+IIO_DEVICES = Path("/sys/bus/iio/devices")
+
+
+def find_ads1115_ain0():
+    """Find the single-ended AIN0 exposed by the Linux ADS1x15 IIO driver."""
+    matches = []
+    for device in IIO_DEVICES.glob("iio:device*"):
+        try:
+            name = (device / "name").read_text().strip()
+        except FileNotFoundError:
+            continue
+        channel = device / "in_voltage0_raw"
+        # Some kernels expose both chips under the driver's ads1015 name.
+        if name in ("ads1115", "ads1015") and channel.is_file():
+            matches.append(channel)
+    if not matches:
+        raise RuntimeError("ADS1115 AIN0 not found. Check the Pi I2C overlay and IIO access")
+    if len(matches) > 1:
+        raise RuntimeError("Multiple ADS1x15 AIN0 inputs found. Set an explicit polarizer_adc_path")
+    return matches[0]
+
+
 @dataclass(frozen=True)
 class PolarizerCalibration:
     adc_path: str
@@ -21,8 +43,12 @@ class PolarizerCalibration:
                 or not 1 <= abs(self.steps_per_deg) <= 1000):
             raise ValueError("Set measured polarizer counts, span and signed steps per degree")
 
+    def adc_input(self):
+        return find_ads1115_ain0() if self.adc_path == "auto" else Path(self.adc_path)
+
     def read(self):
-        counts = median(int(Path(self.adc_path).read_text()) for _ in range(3))
+        channel = self.adc_input()
+        counts = median(int(channel.read_text()) for _ in range(3))
         angle = (counts - self.start_counts) * self.span_deg / (self.end_counts - self.start_counts)
         return counts, angle
 

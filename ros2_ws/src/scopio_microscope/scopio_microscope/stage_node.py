@@ -73,6 +73,13 @@ class StageNode(Node):
                 self.get_parameter("polarizer_end_counts").value,
                 self.get_parameter("polarizer_span_deg").value,
                 self.get_parameter("polarizer_steps_per_deg").value)
+            if adc_path == "auto":
+                try:
+                    channel = self.polarizer.adc_input()
+                except (OSError, RuntimeError) as exc:
+                    self.get_logger().warning(f"Polarizer ADC discovery: {exc}")
+                else:
+                    self.get_logger().info(f"Polarizer ADC detected at {channel}")
 
         self._connect()
         # Retry, so a stage plugged in after launch comes up.

@@ -2,8 +2,48 @@ import tempfile
 import unittest
 from pathlib import Path
 from time import monotonic
+from unittest.mock import Mock, patch
 
 from scopio_microscope.polarizer import PolarizerCalibration
+
+
+class Ads1115DiscoveryTest(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.devices = Path(directory)
+        # Windows cannot create directory names containing a colon.
+        iio = Mock()
+        iio.glob.side_effect = lambda pattern: self.devices.glob(pattern.removeprefix("iio:"))
+        self.enterContext(patch("scopio_microscope.polarizer.IIO_DEVICES", iio))
+        self.calibration = PolarizerCalibration("auto", 1000, 5000, 100.0, 10.0)
+
+    def add_device(self, number, name, channel="in_voltage0_raw"):
+        device = self.devices / f"device{number}"
+        device.mkdir()
+        (device / "name").write_text(name + "\n")
+        (device / channel).write_text("3000\n")
+        return device
+
+    def test_finds_ain0_after_device_number_changes(self):
+        self.add_device(0, "unrelated")
+        self.add_device(1, "ads1115", "in_voltage0-voltage1_raw")
+        adc = self.add_device(4, "ads1115")
+        self.assertEqual(self.calibration.adc_input(), adc / "in_voltage0_raw")
+        self.assertEqual(self.calibration.read(), (3000, 50.0))
+        renumbered = adc.rename(self.devices / "device7")
+        self.assertEqual(self.calibration.adc_input(), renumbered / "in_voltage0_raw")
+
+    def test_missing_adc_then_legacy_name_appears(self):
+        with self.assertRaisesRegex(RuntimeError, "AIN0 not found"):
+            self.calibration.read()
+        self.add_device(2, "ads1015")
+        self.assertEqual(self.calibration.read(), (3000, 50.0))
+
+    def test_multiple_matching_inputs_require_an_explicit_path(self):
+        self.add_device(1, "ads1115")
+        self.add_device(2, "ads1015")
+        with self.assertRaisesRegex(RuntimeError, "Multiple ADS1x15"):
+            self.calibration.read()
 
 
 class PolarizerTest(unittest.TestCase):
