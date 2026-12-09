@@ -1,10 +1,13 @@
 # read, jog, move, or zero. jog is relative; move is relative to optical zero.
 # zero scans from start_deg to end_deg in the two-point calibration coordinate.
 # calibrate starts an optical sweep; calibration_status and cancel_calibration manage it.
+# jog_steps uses motor_steps. set_reference uses angle_deg (0, 90 or 180).
+# clear_references clears the captured points without changing the active calibration.
 string operation
 float64 angle_deg
 float64 start_deg
 float64 end_deg
+int32 motor_steps
 ---
 bool success
 string message
@@ -13,3 +16,5 @@ float64 calibrated_deg
 bool zeroed
 float64 angle_deg
 bool calibrating
+int32[] reference_angles_deg
+int32[] reference_adc_counts

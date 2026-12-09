@@ -8,6 +8,7 @@ from time import monotonic
 
 
 IIO_DEVICES = Path("/sys/bus/iio/devices")
+REFERENCE_ANGLES = (0, 90, 180)
 
 
 def find_ads1115_ain0():
@@ -45,17 +46,52 @@ class PolarizerCalibration:
     end_counts: int
     span_deg: float
     steps_per_deg: float
+    mid_counts: int | None = None
 
     def __post_init__(self):
         if (abs(self.end_counts - self.start_counts) < 100
                 or not 0 < self.span_deg <= 300
                 or not 1 <= abs(self.steps_per_deg) <= 1000):
             raise ValueError("Set measured polarizer counts, span and signed steps per degree")
+        if self.mid_counts is not None:
+            low, high = sorted((self.start_counts, self.end_counts))
+            if not low + 100 <= self.mid_counts <= high - 100:
+                raise ValueError("ADC captures must change consistently through 0°, 90° and 180°. Stay within one ADC arc")
+
+    @classmethod
+    def from_references(cls, adc_path, references):
+        (start, first_step), (middle, middle_step), (end, last_step) = (
+            references[angle] for angle in REFERENCE_ANGLES)
+        first_leg, second_leg = middle_step - first_step, last_step - middle_step
+        if (first_leg * second_leg <= 0
+                or abs(first_leg - second_leg) > 0.25 * max(abs(first_leg), abs(second_leg))):
+            raise ValueError("Use motor jogs to capture two adjacent 90° intervals in the same direction")
+        return cls(adc_path, start, end, 180.0, (last_step - first_step) / 180, middle)
+
+    def angle_for_counts(self, counts):
+        start, end = self.start_counts, self.end_counts
+        if self.mid_counts is None:
+            return (counts - start) * self.span_deg / (end - start)
+        middle = self.mid_counts
+        half_span = self.span_deg / 2
+        if (counts - middle) * (end - start) <= 0:
+            return (counts - start) * half_span / (middle - start)
+        return half_span + (counts - middle) * half_span / (end - middle)
+
+    def _degrees_per_count(self):
+        if self.mid_counts is None:
+            return self.span_deg / abs(self.end_counts - self.start_counts)
+        return self.span_deg / (2 * min(abs(self.mid_counts - self.start_counts),
+                                       abs(self.end_counts - self.mid_counts)))
 
     def read(self):
         counts = read_adc_counts(self.adc_path)
-        angle = (counts - self.start_counts) * self.span_deg / (self.end_counts - self.start_counts)
-        return counts, angle
+        return counts, self.angle_for_counts(counts)
+
+    def has_feedback(self, angle):
+        # Taught endpoints can fluctuate a couple of counts around their captured values.
+        margin = 0 if self.mid_counts is None else 2 * self._degrees_per_count()
+        return -margin <= angle <= self.span_deg + margin
 
     def check_target(self, angle):
         if not isfinite(angle) or not 0 <= angle <= self.span_deg:
@@ -65,11 +101,12 @@ class PolarizerCalibration:
         self.check_target(target)
         _, angle = self.read()
         stalled_steps = 0
-        tolerance = max(0.35, 1 / abs(self.steps_per_deg),
-                        2 * self.span_deg / abs(self.end_counts - self.start_counts))
+        noise = self._degrees_per_count()
+        tolerance = max(0.35, 1 / abs(self.steps_per_deg), 2 * noise)
         burst_limit = min(64, int(5 * abs(self.steps_per_deg)))
         stall_limit = max(128, 2 * abs(self.steps_per_deg))
-        self.check_target(angle)
+        if not self.has_feedback(angle):
+            raise ValueError("ADC reading is outside the calibrated arc. Use motor steps to return to it")
         while abs(target - angle) > tolerance:
             if monotonic() >= deadline:
                 raise RuntimeError("Polarizer move exceeded its time budget")
@@ -79,11 +116,11 @@ class PolarizerCalibration:
             steps = max(-burst_limit, min(burst_limit, steps))
             step_motor(steps)
             _, measured = self.read()
-            self.check_target(measured)
+            if not self.has_feedback(measured):
+                raise RuntimeError("ADC feedback left the calibrated arc")
             progress = (measured - angle) * (1 if delta > 0 else -1)
             if progress < -tolerance:
                 raise RuntimeError("Polarizer moved in the wrong direction. Check motor sign and ADC arc")
-            noise = self.span_deg / abs(self.end_counts - self.start_counts)
             stalled_steps = 0 if progress > noise else stalled_steps + abs(steps)
             if stalled_steps >= stall_limit:
                 raise RuntimeError("Polarizer feedback stalled. Check the motor, coupling and ADC")

@@ -16,7 +16,7 @@ from scopio_interfaces.msg import Calibration, StagePosition
 from scopio_interfaces.srv import MoveAbs, PolarizerControl, StageJog
 from scopio_interfaces.action import MoveStagePath, ScanRegion
 
-from .polarizer import PolarizerCalibration, adc_input, read_adc_counts
+from .polarizer import REFERENCE_ANGLES, PolarizerCalibration, adc_input, read_adc_counts
 from .polarizer_sweep import sweep_optical_arc
 
 
@@ -24,6 +24,7 @@ from .polarizer_sweep import sweep_optical_arc
 GPIO_UART_PORTS = ("/dev/serial0", "/dev/ttyAMA0", "/dev/ttyS0")
 
 MAX_FAILURES = 3      # consecutive failed moves before the board is re-opened
+MAX_POLARIZER_JOG_STEPS = 4096
 
 
 def serial_ports():
@@ -65,6 +66,8 @@ class StageNode(Node):
         self.steps_per_um = {"x": 1.0, "y": 1.0, "z": 1.0}  # from calibration topic
         self.polarizer = None
         self._polarizer_zero = None
+        self._polarizer_motor_enabled = False
+        self._polarizer_references = {}
         self._camera_frame_ready = threading.Condition()
         self._camera_frame = None
         self._polarizer_sweep_lock = threading.Lock()
@@ -139,8 +142,7 @@ class StageNode(Node):
                     from sangaboard import Sangaboard
                     self.sb = Sangaboard(candidate) if candidate else Sangaboard()
                     if self.polarizer:
-                        self.sb.query("n_motors 4")
-                        self._four_motor_position()
+                        self._enable_polarizer_motor()
                     opened = candidate or "<auto-detected>"
                     break
                 except Exception as exc:
@@ -181,6 +183,36 @@ class StageNode(Node):
             raise RuntimeError("Sangaboard firmware did not enable the fourth motor")
         return position
 
+    def _enable_polarizer_motor(self):
+        if self.sb is None:
+            raise RuntimeError("Sangaboard unavailable")
+        if self._polarizer_motor_enabled:
+            return
+        try:
+            self.sb.query("n_motors 4")
+            self._four_motor_position()
+        except Exception:
+            self._restore_three_motor_mode()
+            raise
+        self._polarizer_motor_enabled = True
+
+    def _restore_three_motor_mode(self):
+        self._polarizer_motor_enabled = False
+        if self.sb is None:
+            return
+        try:
+            self.sb.query("n_motors 3")
+            if len(tuple(int(value) for value in self.sb.query("p?").split())) != 3:
+                raise RuntimeError("Sangaboard did not restore three-motor mode")
+        except Exception as exc:
+            self.get_logger().error(f"Could not restore three-motor mode: {exc}")
+            board, self.sb = self.sb, None
+            self._polarizer_references.clear()
+            try:
+                board.close()
+            except Exception as close_error:
+                self.get_logger().warning(f"Could not close Sangaboard: {close_error}")
+
     def _move_four(self, dx, dy, dz, polarizer_steps):
         before = self._four_motor_position()
         self.sb.query(f"mr {dx} {dy} {dz} {polarizer_steps}")
@@ -197,6 +229,50 @@ class StageNode(Node):
             raise
         self._failures = 0
         time.sleep(0.05)  # Allow vibration and the ADC input to settle.
+
+    def _jog_polarizer_steps(self, steps, deadline):
+        if not 1 <= abs(steps) <= MAX_POLARIZER_JOG_STEPS:
+            raise ValueError(f"Enter a signed jog between 1 and {MAX_POLARIZER_JOG_STEPS} motor steps")
+        self._enable_polarizer_motor()
+        while steps:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Motor jog exceeded its time budget")
+            burst = max(-256, min(256, steps))
+            self._step_polarizer(burst)
+            steps -= burst
+
+    def _set_polarizer_reference(self, angle):
+        if angle not in REFERENCE_ANGLES:
+            raise ValueError("Set a reference at 0°, 90°, or 180°")
+        self._enable_polarizer_motor()
+        motor_position = self._four_motor_position()[3]
+        counts = read_adc_counts(self.polarizer_adc_path)
+        references = {**self._polarizer_references, int(angle): (counts, motor_position)}
+        if len(references) == len(REFERENCE_ANGLES):
+            self.polarizer = PolarizerCalibration.from_references(self.polarizer_adc_path, references)
+            self._polarizer_zero = 0.0
+        self._polarizer_references = references
+        message = "Manual calibration applied" if len(references) == len(REFERENCE_ANGLES) else f"Captured {int(angle)}°"
+        return counts, message
+
+    def _read_polarizer(self, response, counts=None):
+        if counts is None:
+            counts = read_adc_counts(self.polarizer_adc_path)
+        response.adc_counts = counts
+        response.calibrated_deg = float("nan")
+        response.reference_angles_deg = sorted(self._polarizer_references)
+        response.reference_adc_counts = [
+            self._polarizer_references[angle][0] for angle in response.reference_angles_deg]
+        if self.polarizer is None:
+            return "Set the 0°, 90°, and 180° references or run Auto-calibrate"
+        angle = self.polarizer.angle_for_counts(counts)
+        if not self.polarizer.has_feedback(angle):
+            return "ADC reading is outside the calibrated arc. Use motor steps to return to it"
+        response.calibrated_deg = angle
+        response.zeroed = self._polarizer_zero is not None
+        if response.zeroed:
+            response.angle_deg = angle - self._polarizer_zero
+        return "ok"
 
     def _on_camera_frame(self, frame):
         with self._camera_frame_ready:
@@ -240,36 +316,37 @@ class StageNode(Node):
             return response
         try:
             deadline = time.monotonic() + 90
-            if operation not in ("read", "jog", "move", "zero"):
-                raise ValueError("Use read, jog, move, or zero")
-            if self.polarizer is None:
-                if operation != "read":
-                    raise RuntimeError("Set the measured polarizer calibration before moving the motor")
-                response.adc_counts = read_adc_counts(self.polarizer_adc_path)
-                response.calibrated_deg = float("nan")
-                response.success = True
-                response.message = "Run Auto-calibrate to enable motion"
-                return response
-            if operation != "read" and self.sb is None:
-                raise RuntimeError("Sangaboard unavailable")
-            if operation == "jog":
-                _, current = self.polarizer.read()
-                self.polarizer.move(current + request.angle_deg, self._step_polarizer, deadline)
-            elif operation == "move":
-                if self._polarizer_zero is None:
-                    raise RuntimeError("Find optical zero before commanding an absolute angle")
-                self.polarizer.move(self._polarizer_zero + request.angle_deg,
-                                    self._step_polarizer, deadline)
-            elif operation == "zero":
-                self._polarizer_zero = self.polarizer.find_zero(
-                    request.start_deg, request.end_deg, self._step_polarizer,
-                    self._polarizer_brightness, deadline)
-            response.adc_counts, response.calibrated_deg = self.polarizer.read()
-            response.zeroed = self._polarizer_zero is not None
-            if response.zeroed:
-                response.angle_deg = response.calibrated_deg - self._polarizer_zero
+            counts = None
+            message = None
+            if operation == "jog_steps":
+                self._jog_polarizer_steps(request.motor_steps, deadline)
+            elif operation == "set_reference":
+                counts, message = self._set_polarizer_reference(request.angle_deg)
+            elif operation == "clear_references":
+                counts = read_adc_counts(self.polarizer_adc_path)
+                self._polarizer_references.clear()
+                message = "Reference captures cleared"
+            elif operation in ("jog", "move", "zero"):
+                if self.polarizer is None:
+                    raise RuntimeError("Calibrate the polarizer before commanding an angle")
+                self._enable_polarizer_motor()
+                if operation == "jog":
+                    _, current = self.polarizer.read()
+                    self.polarizer.move(current + request.angle_deg, self._step_polarizer, deadline)
+                elif operation == "move":
+                    if self._polarizer_zero is None:
+                        raise RuntimeError("Set a zero before commanding an absolute angle")
+                    self.polarizer.move(self._polarizer_zero + request.angle_deg,
+                                        self._step_polarizer, deadline)
+                else:
+                    self._polarizer_zero = self.polarizer.find_zero(
+                        request.start_deg, request.end_deg, self._step_polarizer,
+                        self._polarizer_brightness, deadline)
+            elif operation != "read":
+                raise ValueError("Unknown polarizer operation")
+            status = self._read_polarizer(response, counts)
+            response.message = message or status
             response.success = True
-            response.message = "ok"
         except Exception as exc:
             response.message = str(exc)
         finally:
@@ -307,16 +384,9 @@ class StageNode(Node):
             with self._polarizer_sweep_lock:
                 self._polarizer_sweep_result = (False, "Stage or polarizer is busy")
             return
-        attempted_mode_change = False
+        motor_was_enabled = self._polarizer_motor_enabled
         try:
-            if self.sb is None:
-                raise RuntimeError("Sangaboard unavailable")
-            if self.polarizer is None:
-                # Confirm the sensor before changing controller mode.
-                read_adc_counts(self.polarizer_adc_path)
-                attempted_mode_change = True
-                self.sb.query("n_motors 4")
-                self._four_motor_position()
+            self._enable_polarizer_motor()
             deadline = time.monotonic() + 600
             calibration, zero = sweep_optical_arc(
                 self.polarizer_adc_path, step, self._polarizer_brightness, deadline)
@@ -327,21 +397,12 @@ class StageNode(Node):
                 raise RuntimeError("Polarizer calibration stopped")
             self.polarizer = calibration
             self._polarizer_zero = zero
+            self._polarizer_references.clear()
             result = (True, "Polarizer calibrated and optical zero set")
         except Exception as exc:
             result = (False, str(exc))
-            if attempted_mode_change and self.sb is not None:
-                try:
-                    self.sb.query("n_motors 3")
-                    if len(tuple(int(v) for v in self.sb.query("p?").split())) != 3:
-                        raise RuntimeError("Sangaboard did not restore three-motor mode")
-                except Exception as restore_error:
-                    self.get_logger().error(f"Could not restore three-motor mode: {restore_error}")
-                    board, self.sb = self.sb, None
-                    try:
-                        board.close()
-                    except Exception as close_error:
-                        self.get_logger().warning(f"Could not close Sangaboard: {close_error}")
+            if not motor_was_enabled and self._polarizer_motor_enabled:
+                self._restore_three_motor_mode()
         finally:
             self._lock.release()
         with self._polarizer_sweep_lock:
@@ -355,6 +416,8 @@ class StageNode(Node):
         with self._lock:
             sb, self.sb = self.sb, None
             self._failures = 0
+            self._polarizer_motor_enabled = False
+            self._polarizer_references.clear()
         try:
             if sb is not None and hasattr(sb, "close"):
                 sb.close()
@@ -420,7 +483,7 @@ class StageNode(Node):
             if self.sb is None:
                 raise RuntimeError("Sangaboard unavailable")
             try:
-                if self.polarizer:
+                if self._polarizer_motor_enabled:
                     self._move_four(int(dx), int(dy), int(dz), 0)
                 else:
                     self.sb.move_rel([int(dx), int(dy), int(dz)])
@@ -521,7 +584,7 @@ class StageNode(Node):
         try:
             if self.sb is not None and hasattr(self.sb, "close"):
                 try:
-                    if self.polarizer:
+                    if self._polarizer_motor_enabled:
                         self.sb.query("n_motors 3")
                 finally:
                     self.sb.close()
@@ -533,7 +596,7 @@ class StageNode(Node):
 def main(args=None):
     rclpy.init(args=args)
     node = StageNode()
-    executor = MultiThreadedExecutor(num_threads=4) if node.polarizer else MultiThreadedExecutor()
+    executor = MultiThreadedExecutor(num_threads=4) if node.polarizer_adc_path else MultiThreadedExecutor()
     executor.add_node(node)
     try:
         executor.spin()

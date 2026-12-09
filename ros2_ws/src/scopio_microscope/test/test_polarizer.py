@@ -52,6 +52,31 @@ class Ads1115DiscoveryTest(unittest.TestCase):
             self.calibration.read()
 
 
+class ManualReferenceTest(unittest.TestCase):
+    def test_maps_each_adc_interval_to_ninety_degrees(self):
+        for direction in (1, -1):
+            with self.subTest(direction=direction):
+                references = {0: (16000, 0),
+                              90: (16000 + direction * 5000, 9000 * direction),
+                              180: (16000 + direction * 10000 + direction * 1000, 18000 * direction)}
+                calibration = PolarizerCalibration.from_references("auto", references)
+                self.assertEqual(calibration.steps_per_deg, 100 * direction)
+                for angle, (counts, _) in references.items():
+                    self.assertEqual(calibration.angle_for_counts(counts), angle)
+                self.assertEqual(calibration.angle_for_counts(16000 + direction * 2500), 45)
+                self.assertEqual(calibration.angle_for_counts(16000 + direction * 8000), 135)
+                self.assertTrue(calibration.has_feedback(calibration.angle_for_counts(16000 - direction)))
+                self.assertFalse(calibration.has_feedback(calibration.angle_for_counts(16000 - 20 * direction)))
+
+    def test_rejects_adc_wrap_and_inconsistent_motor_steps(self):
+        with self.assertRaisesRegex(ValueError, "one ADC arc"):
+            PolarizerCalibration.from_references(
+                "auto", {0: (16000, 0), 90: (22000, 9000), 180: (4000, 18000)})
+        with self.assertRaisesRegex(ValueError, "adjacent"):
+            PolarizerCalibration.from_references(
+                "auto", {0: (1000, 0), 90: (7000, 9000), 180: (13000, 27000)})
+
+
 class PolarizerTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
