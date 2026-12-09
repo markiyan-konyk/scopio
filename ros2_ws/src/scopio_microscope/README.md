@@ -49,7 +49,7 @@ It does not own the sensor. It is a client of the [camera server](../../../camer
 
 **`camera/set_controls`.** NaN in a field means "leave it unchanged". `red_gain`, `green_gain`, `blue_gain` and `colour_gain` must be greater than 0. `brightness` may be 0 (its neutral value). `colour_gain` multiplies red and blue before they reach the server. `green_gain` is kept for the interface but has no effect: the ISP has red and blue gains only.
 
-**`camera/white_balance`.** The server turns on auto white balance, waits about 1.2 s, reads the gains it chose and locks them. A monochrome sensor refuses with a reason.
+**`camera/white_balance`.** The server locks the saved flat-field gains. Before calibration, it runs auto white balance for about 1.2 s and locks the measured gains. A monochrome sensor refuses with a reason.
 
 **`camera/autofocus`.**
 

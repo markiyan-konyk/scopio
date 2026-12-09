@@ -141,7 +141,7 @@ Response: `success` (`bool`), `message` (`string`).
 
 ### WhiteBalance
 
-`camera/white_balance`. One-shot auto white balance: measure the gains, then lock them. Empty request.
+`camera/white_balance` locks the saved flat-field gains or measures them with one-shot auto white balance before calibration. Empty request.
 
 Response: `success` (`bool`), `red_gain`, `blue_gain` (`float64`), `message` (`string`).
 

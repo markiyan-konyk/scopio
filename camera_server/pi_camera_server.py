@@ -161,19 +161,23 @@ def apply_controls(d):
 
 
 def do_white_balance():
-    """One-shot AWB: enable auto, let it settle, then lock the measured gains; returns them."""
+    """Lock the flat-field gains, or measure one-shot AWB on an uncalibrated camera."""
     global _manual_white_balance
     if "AwbEnable" not in picam2.camera_controls:
         return {"error": "this sensor has no auto white balance "
                          "(monochrome — there are no colour gains to measure)"}
-    picam2.set_controls({"AwbEnable": True})
-    _manual_white_balance = False
-    time.sleep(1.2)
-    md = picam2.capture_metadata()
-    gains = md.get("ColourGains")
-    if not gains:
-        return {"error": "no gains reported"}
-    r, b = float(gains[0]), float(gains[1])
+    calibration = load_calibration()
+    if calibration.get("tuning") is not None:
+        # These gains compensate for normalization of the calibrated shading tables.
+        r, b = float(calibration["red_gain"]), float(calibration["blue_gain"])
+    else:
+        picam2.set_controls({"AwbEnable": True})
+        _manual_white_balance = False
+        time.sleep(1.2)
+        gains = picam2.capture_metadata().get("ColourGains")
+        if not gains:
+            return {"error": "no gains reported"}
+        r, b = float(gains[0]), float(gains[1])
     picam2.set_controls({"AwbEnable": False, "ColourGains": (r, b)})
     _manual_white_balance = True
     state["red_gain"], state["blue_gain"] = r, b

@@ -383,7 +383,7 @@ class CameraNode(Node):
         return response
 
     def _on_white_balance(self, request, response):
-        """One-shot hardware AWB, run by the camera server, which locks the gains it measures."""
+        """Ask the camera server to lock its saved or measured white balance."""
         if not self.connected:
             response.success = False
             response.message = "Camera unavailable"

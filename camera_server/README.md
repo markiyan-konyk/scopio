@@ -26,7 +26,7 @@ On `http://127.0.0.1:8081`. There is **no authentication**: this server must nev
 | `GET /controls` | Current settings merged with live sensor metadata, the modes on offer, and the frame counter | 200 |
 | `POST /controls` | Set settings from a partial JSON body; returns the new settings | 200 |
 | `POST /mode` | `{"mode": "detail"}` or `{"mode": "fast"}` | 200, or **400** if refused |
-| `POST /white_balance` | One-shot auto white balance, then lock the measured gains; returns them | 200, or **409** if refused |
+| `POST /white_balance` | Lock and return the saved flat-field gains, or measure them with one-shot auto white balance before calibration | 200, or **409** if refused |
 | `POST /calibrate` | Capture an IMX219 blank field, apply lens shading, lock white balance, and save the calibration | 200 with the gains, or **409** if refused |
 | `GET /focus` | `{"metric": …}`: the size in bytes of the newest JPEG. A sharper image compresses less. | 200 |
 
@@ -54,7 +54,11 @@ Every endpoint answers **503** until the sensor is open, with a body that says w
 - `framerate` is clamped to 1 and the running mode's maximum. Asking for more is silently clamped by libcamera otherwise, and the reported rate would be a lie.
 - Controls this sensor does not advertise are dropped, with one log line. A monochrome sensor has no colour gains or white balance. Without this, one unknown key made picamera2 reject the whole request.
 
-**`POST /white_balance`** turns auto white balance on, waits about 1.2 s, reads the gains libcamera chose and locks them as manual gains, so they do not drift. It answers 409 on a monochrome sensor.
+**`POST /white_balance`** reapplies the gains saved by flat-field calibration.
+Before calibration, it runs libcamera's auto white balance for about 1.2 s and
+locks the measured gains. Use **Calibrate Camera** to measure a new white
+reference after changing the optics or illumination. This endpoint answers
+409 on a monochrome sensor.
 
 **`POST /calibrate`** expects a uniformly illuminated blank field and targets
 the Pi 4 with the IMX219. Remove the specimen, keep the optics and illumination

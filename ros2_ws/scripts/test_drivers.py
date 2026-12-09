@@ -1140,6 +1140,39 @@ def test_camera_calibration_applies_static_green_equalisation_and_white_balance(
         cs.save_calibration.assert_called_once_with({"tuning": tuning, **gains})
 
 
+def test_white_balance_reapplies_saved_flat_field_gains_without_running_awb():
+    from unittest.mock import Mock, patch
+
+    cs = _camera_server()
+    camera = Mock(camera_controls={"AwbEnable": None, "ColourGains": None})
+    gains = {"red_gain": 0.81, "blue_gain": 1.23}
+    with patch.multiple(cs, picam2=camera, state=dict(cs.state), _manual_white_balance=False,
+                        load_calibration=Mock(return_value={"tuning": {}, **gains})):
+        assert cs.do_white_balance() == gains
+        assert cs._manual_white_balance
+        assert all(cs.state[key] == value for key, value in gains.items())
+        camera.set_controls.assert_called_once_with(
+            {"AwbEnable": False, "ColourGains": (0.81, 1.23)}
+        )
+        camera.capture_metadata.assert_not_called()
+
+
+def test_white_balance_still_measures_gains_before_flat_field_calibration():
+    from unittest.mock import Mock, call, patch
+
+    cs = _camera_server()
+    camera = Mock(camera_controls={"AwbEnable": None, "ColourGains": None})
+    camera.capture_metadata.return_value = {"ColourGains": (1.3, 1.8)}
+    with patch.multiple(cs, picam2=camera, state=dict(cs.state), _manual_white_balance=False,
+                        load_calibration=Mock(return_value={})), patch.object(cs.time, "sleep"):
+        assert cs.do_white_balance() == {"red_gain": 1.3, "blue_gain": 1.8}
+        assert cs._manual_white_balance
+        assert camera.set_controls.call_args_list == [
+            call({"AwbEnable": True}),
+            call({"AwbEnable": False, "ColourGains": (1.3, 1.8)}),
+        ]
+
+
 class MonoCamera:
     """A monochrome sensor: no AwbEnable, no ColourGains, no Saturation."""
 
