@@ -66,6 +66,10 @@ you plan to use for imaging, and keep the illumination steady. Use the analogue
 gain you plan to image with and adjust exposure if the blank field is too dark
 or overexposed. Calibration briefly interrupts MJPEG to capture a
 full-resolution raw reference, then applies lens shading and white balance.
+It checks the blank field in the processed preview with shadow correction
+temporarily disabled, and refines the red and blue gains before saving. If the
+field is too dark, too bright, or cannot be neutralized, calibration reports
+the failure and restores the previous settings.
 The reference uses the IMX219's nominal black level of 64 raw counts.
 Calibration also enables full green equalisation in the ISP, so demosaicing
 uses the mean of the two Bayer green planes, as OpenFlexure does for

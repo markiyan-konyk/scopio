@@ -1172,6 +1172,7 @@ def test_camera_calibration_applies_static_green_equalisation_and_white_balance(
         CALIBRATION_PATH=object(), load_calibration=Mock(return_value={}),
         get_controls=Mock(return_value=settings),
         capture_flat_field=Mock(return_value=((tables, gains), {})),
+        refine_flat_field_gains=Mock(side_effect=lambda camera, gains: gains),
         restore_camera=Mock(side_effect=restore_camera), save_calibration=Mock(),
     ):
         assert cs.calibrate_camera() == gains
@@ -1194,6 +1195,48 @@ def test_camera_calibration_applies_static_green_equalisation_and_white_balance(
         }
         assert cs.capture_flat_field.call_args.kwargs == {"auto_expose": True, "exposure_budget": 33333}
         assert cs.restore_camera.call_args.args[1]["exposure"] == 20000
+
+        cs.save_calibration.reset_mock()
+        cs.refine_flat_field_gains.side_effect = ValueError("Could not neutralize the blank field")
+        assert cs.calibrate_camera() == {"error": "Could not neutralize the blank field"}
+        cs.save_calibration.assert_not_called()
+        assert cs.restore_camera.call_args.args[0] is None
+
+
+def test_calibration_corrects_a_pink_processed_blank_field():
+    from contextlib import nullcontext
+    from unittest.mock import Mock, patch
+
+    import numpy as np
+
+    cs = _camera_server()
+    camera = Mock()
+    camera.stream_configuration.return_value = {"size": (4, 2)}
+    original_callback = camera.post_callback
+    # The raw-derived starting gains still render a pink reference. Simulate
+    # a stable ISP response to the requested red/blue gains.
+    neutral_gains = np.array([0.8, 0.75])
+
+    def capture(**kwargs):
+        requested = camera.set_controls.call_args.args[0]["ColourGains"]
+        red, blue = 128 * np.sqrt(np.array(requested) / neutral_gains)
+        green = 128
+        y = 0.299 * red + 0.587 * green + 0.114 * blue
+        cb, cr = (blue - y) / 1.772 + 128, (red - y) / 1.402 + 128
+        frame = np.rint([[y] * 4, [y] * 4, [cb, cb, cr, cr]]).astype(np.uint8)
+        request = Mock()
+        request.get_metadata.return_value = {"ColourGains": requested}
+        request.frame = frame
+        return nullcontext(request)
+
+    camera.captured_request.side_effect = capture
+    with patch.multiple(cs, state=dict(cs.state),
+                        MappedArray=lambda request, name: nullcontext(types.SimpleNamespace(
+                            array=request.frame))):
+        corrected = cs.refine_flat_field_gains(camera, {"red_gain": 1.2, "blue_gain": 1.1})
+        np.testing.assert_allclose(list(corrected.values()), neutral_gains, rtol=0.06)
+        assert cs.state["red_gain"] == corrected["red_gain"]
+    assert camera.post_callback is original_callback
 
 
 def test_auto_exposure_uses_raw_signal_and_stays_within_frame_budget():

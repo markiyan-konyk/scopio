@@ -75,10 +75,26 @@ def suppress_shadow_chroma(frame, size):
     if peak.min() >= SHADOW_LUMA_HIGH:
         return
 
-    # The two chroma planes have half the luma stride, including any padding.
-    chroma = frame[height:].reshape(height, frame.shape[1] // 2)
-    for plane in (chroma[:height // 2, :width // 2], chroma[height // 2:, :width // 2]):
+    for plane in chroma_planes(frame, size):
         plane[:] = _shadow_chroma[peak, plane]
+
+
+def chroma_planes(frame, size):
+    # The two YUV420 chroma planes have half the luma stride, including padding.
+    width, height = size
+    chroma = frame[height:].reshape(height, frame.shape[1] // 2)
+    return chroma[:height // 2, :width // 2], chroma[height // 2:, :width // 2]
+
+
+def blank_field_preview_rgb(frame, size):
+    """Measure the median colour of a processed, full-range sYCC frame."""
+    width, height = size
+    y = frame[:height:8, :width:8].astype(float)
+    cb, cr = (plane[::4, ::4].astype(float) - 128 for plane in chroma_planes(frame, size))
+    if not 32 <= np.median(y) <= 235:
+        raise ValueError("The processed blank field is too dark or bright to verify white balance")
+    rgb = (y + 1.402 * cr, y - 0.344136 * cb - 0.714136 * cr, y + 1.772 * cb)
+    return np.median(np.clip(rgb, 0, 255), axis=(1, 2))
 
 
 
@@ -240,7 +256,7 @@ def capture_flat_field(cam, exposure, analogue_gain, *, auto_expose, exposure_bu
 
     # Raw samples bypass lens shading, white balance, and the JPEG processing.
     # Restart with each trial's controls to avoid reading a previous exposure.
-    deadline = time.monotonic() + 20
+    deadline = time.monotonic() + 15
     for _ in range(10 if auto_expose else 1):
         cam.set_controls({"AeEnable": False, "ExposureTime": exposure,
                           "AnalogueGain": analogue_gain})
@@ -356,6 +372,42 @@ def restore_camera(tuning, settings):
         raise
 
 
+def refine_flat_field_gains(camera, gains):
+    """Check the processed blank field and correct any residual global cast."""
+    size = camera.stream_configuration("main")["size"]
+    previous_callback = camera.post_callback
+    camera.post_callback = None
+    requested = np.array([gains["red_gain"], gains["blue_gain"]])
+    deadline = time.monotonic() + 8
+    try:
+        for _ in range(8):
+            camera.set_controls({"AwbEnable": False, "ColourGains": tuple(requested.tolist())})
+            # Read a frame carrying the requested gains, after the control latency.
+            while (remaining := deadline - time.monotonic()) > 0:
+                with camera.captured_request(flush=True, wait=remaining) as request:
+                    applied = request.get_metadata().get("ColourGains")
+                    if applied is None or not np.allclose(applied, requested, rtol=0.01, atol=0.001):
+                        continue
+                    with MappedArray(request, "main") as mapped:
+                        red, green, blue = blank_field_preview_rgb(mapped.array, size)
+                    break
+            else:
+                raise RuntimeError("Timed out verifying white balance on the camera preview")
+
+            channels = np.array([red, blue])
+            if np.max(abs(channels - green)) <= max(3, 0.025 * green):
+                r, b = requested.tolist()
+                state.update(red_gain=r, blue_gain=b)
+                return {"red_gain": r, "blue_gain": b}
+            # The preview is gamma-encoded and has passed through the ISP colour
+            # matrix. Use a damped update and measure again with the new gains.
+            requested = np.clip(requested * (max(green, 1) / channels.clip(1)) ** 0.55,
+                                0.1, 32.0)
+    finally:
+        camera.post_callback = previous_callback
+    raise ValueError("Could not neutralize the blank field. Use steady, even white illumination.")
+
+
 def calibrate_camera(*, auto_expose=False, exposure=None, analogue_gain=None):
     global picam2, camera_error, _manual_white_balance
 
@@ -403,6 +455,7 @@ def calibrate_camera(*, auto_expose=False, exposure=None, analogue_gain=None):
             ("exposure", exposure), ("analogue_gain", analogue_gain)
         ) if value is not None}
         restore_camera(tuning, {**settings, **manual_settings, **auto_settings, **gains})
+        gains = refine_flat_field_gains(picam2, gains)
         save_calibration({"tuning": tuning, **gains})
         return {**gains, **auto_settings}
     except Exception as exc:
