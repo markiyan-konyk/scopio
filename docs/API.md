@@ -29,6 +29,7 @@ A missing or wrong key gets a 401 (HTTP) or an `unauthorized` error frame and cl
 | `POST /api/v1/camera/controls` | yes | Set camera settings. Partial JSON: `framerate`, `exposure`, `analogue_gain`, `red_gain`, `blue_gain`, `contrast`, `saturation`, `brightness`, `sharpness` |
 | `POST /api/v1/camera/mode` | yes | `{"mode": "detail"}` or `{"mode": "fast"}` |
 | `POST /api/v1/camera/white_balance` | yes | Lock saved flat-field gains or run one-shot auto white balance before calibration |
+| `POST /api/v1/camera/calibrate` | yes | Calibrate a blank field with current or supplied `exposure` and `analogue_gain`, or send `{"auto_expose": true}` to find them automatically |
 | `GET /api/v1/camera/focus` | yes | A cheap focus metric: the size of the latest JPEG |
 
 The camera routes pass the camera server's replies and error codes through. They are described in [camera_server/README.md](../camera_server/README.md#endpoints).

@@ -1155,7 +1155,7 @@ def test_camera_calibration_applies_static_green_equalisation_and_white_balance(
     cs = _camera_server()
     camera = Mock(camera_properties={"Model": "imx219"},
                   camera_controls={"AwbEnable": None, "ColourGains": None})
-    settings = {"mode": "detail", "exposure": 10000, "analogue_gain": 1.0,
+    settings = {"mode": "detail", "exposure": 10000, "analogue_gain": 1.0, "framerate": 30,
                 "red_gain": 2.4, "blue_gain": 2.5}
     gains = {"red_gain": 0.8, "blue_gain": 1.2}
     base = {"algorithms": [
@@ -1164,12 +1164,15 @@ def test_camera_calibration_applies_static_green_equalisation_and_white_balance(
         {"rpi.geq": {"offset": 204, "slope": 0.01633}},
     ]}
     tables = ([1.0] * 192,) * 3
+    def restore_camera(tuning, restored_settings):
+        cs.picam2 = camera
+
     with patch.multiple(
         cs, Picamera2=Mock(load_tuning_file=Mock(return_value=base)), picam2=camera,
         CALIBRATION_PATH=object(), load_calibration=Mock(return_value={}),
         get_controls=Mock(return_value=settings),
-        capture_flat_field=Mock(return_value=(tables, gains)),
-        restore_camera=Mock(), save_calibration=Mock(),
+        capture_flat_field=Mock(return_value=((tables, gains), {})),
+        restore_camera=Mock(side_effect=restore_camera), save_calibration=Mock(),
     ):
         assert cs.calibrate_camera() == gains
         tuning, restored = cs.restore_camera.call_args.args
@@ -1179,6 +1182,48 @@ def test_camera_calibration_applies_static_green_equalisation_and_white_balance(
         assert tuning["algorithms"][2]["rpi.geq"] == {"offset": 65535, "slope": 0.01633}
         assert base["algorithms"][2]["rpi.geq"]["offset"] == 204
         cs.save_calibration.assert_called_once_with({"tuning": tuning, **gains})
+
+        assert cs.calibrate_camera(exposure=12000, analogue_gain=2) == gains
+        assert cs.capture_flat_field.call_args.args[1:] == (12000, 2)
+        assert cs.restore_camera.call_args.args[1] == {
+            **settings, **gains, "exposure": 12000, "analogue_gain": 2,
+        }
+        cs.capture_flat_field.return_value = ((tables, gains), {"exposure": 20000, "analogue_gain": 1.5})
+        assert cs.calibrate_camera(auto_expose=True) == {
+            **gains, "exposure": 20000, "analogue_gain": 1.5,
+        }
+        assert cs.capture_flat_field.call_args.kwargs == {"auto_expose": True, "exposure_budget": 33333}
+        assert cs.restore_camera.call_args.args[1]["exposure"] == 20000
+
+
+def test_auto_exposure_uses_raw_signal_and_stays_within_frame_budget():
+    from contextlib import nullcontext
+    from unittest.mock import Mock, patch
+
+    import numpy as np
+
+    cs = _camera_server()
+    camera = Mock(camera_controls={"ExposureTime": (100, 200000, 10000),
+                                  "AnalogueGain": (1.0, 8.0, 1.0)})
+    camera.camera_configuration.return_value = {
+        "raw": {"size": (3280, 2464), "format": "SBGGR10"},
+    }
+
+    def capture(**kwargs):
+        settings = camera.set_controls.call_args.args[0]
+        exposure, gain = settings["ExposureTime"], settings["AnalogueGain"]
+        signal = round(exposure * gain / 100)
+        request = Mock()
+        request.make_array.return_value = np.full((16, 16), signal + 64, dtype="<u2")
+        request.get_metadata.return_value = {"ExposureTime": exposure, "AnalogueGain": gain}
+        return nullcontext(request)
+
+    camera.captured_request.side_effect = capture
+    with patch.object(cs, "tables_from_imx219_raw", return_value=("tables", "gains")):
+        assert cs.capture_flat_field(camera, 10000, 3.0, auto_expose=True, exposure_budget=20000) == (
+            ("tables", "gains"), {"exposure": 20000, "analogue_gain": 2.0},
+        )
+    assert camera.stop.call_count == 2
 
 
 def test_white_balance_reapplies_saved_flat_field_gains_without_running_awb():

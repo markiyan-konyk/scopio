@@ -18,7 +18,12 @@ from picamera2 import MappedArray, Picamera2
 from picamera2.encoders import MJPEGEncoder
 from picamera2.outputs import FileOutput
 
-from flat_field import BAYER_FORMATS, tables_from_imx219_raw, tuning_with_lens_shading
+from flat_field import (
+    BAYER_FORMATS,
+    IMX219_BLACK_LEVEL,
+    tables_from_imx219_raw,
+    tuning_with_lens_shading,
+)
 
 # Loopback by default: this server has no auth, so it must never face the LAN.
 HOST = os.environ.get("CAM_HOST", "127.0.0.1")
@@ -213,7 +218,7 @@ def do_white_balance():
     return {"red_gain": r, "blue_gain": b}
 
 
-def capture_flat_field(cam, exposure, analogue_gain):
+def capture_flat_field(cam, exposure, analogue_gain, *, auto_expose, exposure_budget):
     """Capture a raw reference while MJPEG recording is stopped."""
     cam.post_callback = None
     size = (3280, 2464)
@@ -221,23 +226,56 @@ def capture_flat_field(cam, exposure, analogue_gain):
         main={"size": (640, 480), "format": "RGB888"},
         raw={"size": size, "format": "SBGGR10"},
         sensor={"output_size": size, "bit_depth": 10},
-        controls={
-            "AeEnable": False,
-            "ExposureTime": exposure,
-            "AnalogueGain": analogue_gain,
-        },
     ))
     raw = cam.camera_configuration()["raw"]
     if raw["format"] not in BAYER_FORMATS or raw["size"] != size:
         raise RuntimeError("The camera did not configure full-resolution unpacked Bayer10")
 
-    cam.start()
-    try:
-        with cam.captured_request(flush=True) as request:
-            frame = request.make_array("raw").view("<u2")[:, :size[0]]
-            return tables_from_imx219_raw(frame, raw["format"])
-    finally:
-        cam.stop()
+    if auto_expose:
+        min_exposure, max_exposure, _ = cam.camera_controls["ExposureTime"]
+        min_gain, max_gain, _ = cam.camera_controls["AnalogueGain"]
+        max_exposure = max(min_exposure, min(max_exposure, exposure_budget))
+        exposure = max(min_exposure, min(max_exposure, exposure))
+        analogue_gain = min_gain
+
+    # Raw samples bypass lens shading, white balance, and the JPEG processing.
+    # Restart with each trial's controls to avoid reading a previous exposure.
+    deadline = time.monotonic() + 20
+    for _ in range(10 if auto_expose else 1):
+        cam.set_controls({"AeEnable": False, "ExposureTime": exposure,
+                          "AnalogueGain": analogue_gain})
+        cam.start()
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Timed out while auto-exposing the blank field")
+            with cam.captured_request(flush=True, wait=remaining) as request:
+                frame = request.make_array("raw").view("<u2")[:, :size[0]]
+                if not auto_expose:
+                    return tables_from_imx219_raw(frame, raw["format"]), {}
+                metadata = request.get_metadata()
+                measured_exposure = int(metadata["ExposureTime"])
+                measured_gain = float(metadata["AnalogueGain"])
+                if measured_exposure <= 0 or measured_gain <= 0:
+                    raise RuntimeError("Camera reported an invalid calibration exposure")
+                # Sample all four Bayer planes. Aim for 400 signal counts
+                # after black subtraction, with headroom for flat-field gains.
+                samples = [frame[y::8, x::8] for y in range(2) for x in range(2)]
+                signal = np.percentile(samples, 99.9, axis=(1, 2)).max() - IMX219_BLACK_LEVEL
+                if 380 <= signal <= 420:
+                    return tables_from_imx219_raw(frame, raw["format"]), {
+                        "exposure": measured_exposure, "analogue_gain": measured_gain,
+                    }
+        finally:
+            cam.stop()
+
+        next_budget = measured_exposure * measured_gain * 400 / max(signal, 1)
+        next_exposure = int(np.clip(round(next_budget / min_gain), min_exposure, max_exposure))
+        next_gain = float(np.clip(next_budget / next_exposure, min_gain, max_gain))
+        if (next_exposure, next_gain) == (exposure, analogue_gain):
+            break
+        exposure, analogue_gain = next_exposure, next_gain
+    raise ValueError("Could not auto-expose the blank field. Adjust the illumination or frame rate.")
 
 
 def _configure(cam, name):
@@ -318,7 +356,7 @@ def restore_camera(tuning, settings):
         raise
 
 
-def calibrate_camera():
+def calibrate_camera(*, auto_expose=False, exposure=None, analogue_gain=None):
     global picam2, camera_error, _manual_white_balance
 
     if CALIBRATION_PATH is None:
@@ -327,6 +365,14 @@ def calibrate_camera():
         return {"error": "Flat-field calibration requires an IMX219 sensor"}
     if not {"AwbEnable", "ColourGains"} <= picam2.camera_controls.keys():
         return {"error": "The camera does not support manual white balance"}
+    if auto_expose and (exposure is not None or analogue_gain is not None):
+        return {"error": "Choose automatic or manual exposure settings"}
+    if exposure is not None and (type(exposure) is not int or not 1 <= exposure <= 1_000_000):
+        return {"error": "Exposure must be a whole number from 1 to 1000000 microseconds"}
+    if analogue_gain is not None and (
+        type(analogue_gain) not in (int, float) or not 1 <= analogue_gain <= 16
+    ):
+        return {"error": "Analogue gain must be between 1 and 16"}
 
     previous = load_calibration()
     base_tuning = Picamera2.load_tuning_file(
@@ -344,16 +390,21 @@ def calibrate_camera():
     try:
         try:
             camera.stop_recording()
-            tables, gains = capture_flat_field(
-                camera, settings["exposure"], settings["analogue_gain"]
+            (tables, gains), auto_settings = capture_flat_field(
+                camera, exposure if exposure is not None else settings["exposure"],
+                analogue_gain if analogue_gain is not None else settings["analogue_gain"],
+                auto_expose=auto_expose, exposure_budget=int(1_000_000 / settings["framerate"]),
             )
             tuning = tuning_with_lens_shading(base_tuning, *tables)
         finally:
             camera.close()
 
-        restore_camera(tuning, {**settings, **gains})
+        manual_settings = {key: value for key, value in (
+            ("exposure", exposure), ("analogue_gain", analogue_gain)
+        ) if value is not None}
+        restore_camera(tuning, {**settings, **manual_settings, **auto_settings, **gains})
         save_calibration({"tuning": tuning, **gains})
-        return gains
+        return {**gains, **auto_settings}
     except Exception as exc:
         try:
             if picam2 is not None:
@@ -510,7 +561,14 @@ class Handler(server.BaseHTTPRequestHandler):
             elif self.path == "/mode":
                 self._guard(lambda: self._reply(set_mode(str(d.get("mode", ""))), 400))
             elif self.path == "/calibrate":
-                self._guard(lambda: self._reply(calibrate_camera(), 409))
+                if not isinstance(d, dict) or type(d.get("auto_expose", False)) is not bool:
+                    self._json({"error": "auto_expose must be a boolean"}, 400)
+                else:
+                    self._guard(lambda: self._reply(
+                        calibrate_camera(auto_expose=d.get("auto_expose", False),
+                                         exposure=d.get("exposure"),
+                                         analogue_gain=d.get("analogue_gain")), 409
+                    ))
             else:
                 self._guard(lambda: self._reply(do_white_balance(), 409))
         finally:

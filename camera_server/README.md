@@ -86,6 +86,16 @@ The gateway exposes this operation at
 in its persistent camera volume. For a host installation, set that variable to
 a file in an existing directory writable by the service.
 
+Send `{"auto_expose": true}` for full auto-calibration. With the lamp and optics
+fixed, it adjusts exposure and analogue gain toward 400 raw signal counts,
+using the brightest channel's 99.9th percentile, before computing shading and
+white-balance gains. It applies the selected exposure and gain to the running
+camera and includes them in the response. An empty body uses the current
+exposure and gain. For a manual reference, optionally specify `exposure` in
+microseconds and `analogue_gain` in the request body. The calibration file
+persists shading and white-balance gains. Exposure and analogue gain are
+runtime settings.
+
 ## Sensor modes
 
 You cannot have both resolution and frame rate: more pixels per frame means fewer frames per second. So the server offers two modes, chosen by `pick_modes()` from what the attached module advertises. Nothing is hard-coded per sensor.
