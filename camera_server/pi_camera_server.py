@@ -12,7 +12,9 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Condition
 
-from picamera2 import Picamera2
+import numpy as np
+from libcamera import ColorSpace
+from picamera2 import MappedArray, Picamera2
 from picamera2.encoders import MJPEGEncoder
 from picamera2.outputs import FileOutput
 
@@ -46,6 +48,33 @@ state = {
 # Filled in when the sensor opens: {"detail": {...}, "fast": {...}}.
 available_modes = {}
 _manual_white_balance = False
+
+# Chroma is unreliable near black. Fade the correction across shadow levels
+# instead of switching it on abruptly at a visible brightness threshold.
+SHADOW_LUMA_LOW, SHADOW_LUMA_HIGH = 48, 96
+_chroma_weight = np.clip(
+    (np.arange(256) - SHADOW_LUMA_LOW) / (SHADOW_LUMA_HIGH - SHADOW_LUMA_LOW), 0, 1
+)
+_shadow_chroma = np.rint(
+    128 + _chroma_weight[:, None] * (np.arange(256) - 128)
+).astype(np.uint8)
+
+
+def suppress_shadow_chroma(frame, size):
+    """Reduce chroma in dark YUV420 blocks in place, leaving luma intact."""
+    width, height = size
+    luma = frame[:height, :width]
+    peak = np.maximum(luma[::2, ::2], luma[::2, 1::2])
+    np.maximum(peak, luma[1::2, ::2], out=peak)
+    np.maximum(peak, luma[1::2, 1::2], out=peak)
+    if peak.min() >= SHADOW_LUMA_HIGH:
+        return
+
+    # The two chroma planes have half the luma stride, including any padding.
+    chroma = frame[height:].reshape(height, frame.shape[1] // 2)
+    for plane in (chroma[:height // 2, :width // 2], chroma[height // 2:, :width // 2]):
+        plane[:] = _shadow_chroma[peak, plane]
+
 
 
 def pick_modes(sensor_modes, max_detail_w=None):
@@ -186,6 +215,7 @@ def do_white_balance():
 
 def capture_flat_field(cam, exposure, analogue_gain):
     """Capture a raw reference while MJPEG recording is stopped."""
+    cam.post_callback = None
     size = (3280, 2464)
     cam.configure(cam.create_still_configuration(
         main={"size": (640, 480), "format": "RGB888"},
@@ -214,15 +244,28 @@ def _configure(cam, name):
     """Configure `cam` for one of pick_modes()'s modes and start MJPEG recording."""
     spec = available_modes.get(name) or available_modes["detail"]
     fps = spec["fps"] or state["framerate"]
+    protect_shadows = (cam.camera_properties.get("Model") == "imx219"
+                       and "ColourGains" in cam.camera_controls)
+    pixel_format = "YUV420" if protect_shadows else "RGB888"
+    colour_space = {"colour_space": ColorSpace.Sycc()} if protect_shadows else {}
     cam.configure(cam.create_video_configuration(
         sensor={"output_size": tuple(spec["sensor"])},
-        main={"size": tuple(spec["size"]), "format": "RGB888"},
+        main={"size": tuple(spec["size"]), "format": pixel_format},
         controls={"FrameRate": fps},
+        **colour_space,
     ))
+    size = cam.stream_configuration("main")["size"]
+    cam.post_callback = None
+    if protect_shadows:
+        def correct_shadows(request):
+            with MappedArray(request, "main") as mapped:
+                suppress_shadow_chroma(mapped.array, size)
+
+        cam.post_callback = correct_shadows
     cam.start_recording(MJPEGEncoder(), FileOutput(output))
-    state.update(mode=name, width=spec["size"][0], height=spec["size"][1],
+    state.update(mode=name, width=size[0], height=size[1],
                  window=spec["window"][0], framerate=fps)
-    print(f"Camera mode {name}: {spec['size'][0]}x{spec['size'][1]} @ {fps:g} fps "
+    print(f"Camera mode {name}: {size[0]}x{size[1]} @ {fps:g} fps "
           f"from sensor {spec['sensor'][0]}x{spec['sensor'][1]}"
           f"{'' if spec['full_fov'] else '  (CROPPED -- narrower field of view)'}",
           flush=True)

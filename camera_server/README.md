@@ -75,6 +75,12 @@ setup. [OpenFlexure tuning code](https://gitlab.com/openflexure/openflexure-micr
 The colour-crosstalk correction in the paper requires separate red, green, and
 blue reference measurements. [Bowman et al. (2020)](https://doi.org/10.5334/joh.20)
 
+The IMX219 MJPEG stream suppresses residual colour casts in deep shadows by
+reducing chroma before JPEG encoding. The correction tapers between luma
+levels 48 and 96 on the 8-bit scale and preserves the luma plane. This also
+reduces real colour in dark areas of the stream. Raw calibration frames bypass
+this processing.
+
 The gateway exposes this operation at
 `POST /api/v1/camera/calibrate`. Compose sets `CAM_CALIBRATION_PATH` to a file
 in its persistent camera volume. For a host installation, set that variable to

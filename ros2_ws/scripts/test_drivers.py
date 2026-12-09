@@ -1069,7 +1069,8 @@ def _camera_server():
         return sys.modules["pi_camera_server"]
     root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
     sys.path.insert(0, os.path.join(root, "camera_server"))
-    for name, attrs in [("picamera2", {"Picamera2": object}),
+    for name, attrs in [("libcamera", {"ColorSpace": types.SimpleNamespace(Sycc=lambda: "Sycc")}),
+                        ("picamera2", {"Picamera2": object, "MappedArray": object}),
                         ("picamera2.encoders", {"MJPEGEncoder": object}),
                         ("picamera2.outputs", {"FileOutput": object})]:
         mod = types.ModuleType(name)
@@ -1078,6 +1079,46 @@ def _camera_server():
         sys.modules[name] = mod
     import pi_camera_server
     return pi_camera_server
+
+
+def test_imx219_stream_reduces_shadow_chroma_before_encoding():
+    from contextlib import nullcontext
+    from unittest.mock import Mock, patch
+
+    import numpy as np
+
+    cs = _camera_server()
+    size = (6, 2)
+    camera = Mock(camera_properties={"Model": "imx219"},
+                  camera_controls={"ColourGains": None})
+    camera.stream_configuration.return_value = {"size": size}
+    mode = {"sensor": (1640, 1232), "size": size, "fps": 30,
+            "window": (3280, 2464), "full_fov": True}
+    frame = np.array([
+        [24, 24, 72, 72, 24, 24, 255, 255],
+        [24, 24, 72, 72, 24, 96, 255, 255],
+        [188, 188, 188, 255, 168, 168, 168, 255],
+    ], dtype=np.uint8)
+    luma = frame[:2].copy()
+    request = object()
+    mapped_array = Mock(return_value=nullcontext(types.SimpleNamespace(array=frame)))
+    with patch.multiple(cs, available_modes={"detail": mode}, state=dict(cs.state),
+                        MappedArray=mapped_array, FileOutput=Mock()):
+        cs._configure(camera, "detail")
+        config = camera.create_video_configuration.call_args.kwargs
+        assert config["main"]["format"] == "YUV420" and config["colour_space"] == "Sycc"
+        camera.post_callback(request)
+        mapped_array.assert_called_once_with(request, "main")
+
+        # Chroma goes neutral in dark blocks, fades at intermediate luma, and
+        # stays intact where any pixel is bright. Padding and luma stay intact.
+        np.testing.assert_array_equal(frame[:2], luma)
+        np.testing.assert_array_equal(frame[2], [128, 158, 188, 255, 128, 148, 168, 255])
+
+        camera.camera_properties["Model"] = "imx708"
+        cs._configure(camera, "detail")
+        assert camera.create_video_configuration.call_args.kwargs["main"]["format"] == "RGB888"
+        assert camera.post_callback is None
 
 
 def test_flat_field_uses_the_mean_of_both_bayer_green_planes():
