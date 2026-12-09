@@ -8,9 +8,9 @@ The stage node discovers the ADS1115 and reads the PHS21 wiper through Linux IIO
 2. For a Raspberry Pi with an ADS1115, power the ADC module at 3.3 V, share ground with the Pi, and connect SDA and SCL to the Pi I²C bus. Connect PHS21 terminal 1 to ground, terminal 3 to 3.3 V, and terminal 2 (wiper) to ADS1115 AIN0. For an ADS1115 at address 0x48, enable I²C and add `dtoverlay=ads1115,cha_enable,cha_cfg=4,cha_gain=1` to the Pi boot configuration. After reboot, locate the ADS1115 under `/sys/bus/iio/devices/` and confirm that reading its `in_voltage0_raw` file responds to rotation. The IIO path must be readable inside the SCOPIO container. See the [Pi overlay reference](https://github.com/raspberrypi/firmware/blob/master/boot/overlays/README) and [PHS21 datasheet](https://www.ttelectronics.com/TTElectronics/media/ProductFiles/Datasheet/PHS21.pdf).
 3. Rebuild and restart the SCOPIO stack with `docker compose up -d --build` from `ros2_ws` and use the updated UI. **Read angle** should show raw ADC counts. With the continuous-rotation assembly, a fixed analyzer, clear field, and fixed exposure and gain, click **Auto-calibrate**.
 
-The sweep fits the measured intensity to [Malus's law](https://openstax.org/books/university-physics-volume-3/pages/1-7-polarization) on a continuous part of the ADC travel. It requires two observed minima with a maximum between them. It assigns the first dark position **90°**, the maximum **135°**, and the second dark position **180°**, then returns to **90°**. This is the automatic calibration scale. One dark-to-dark cycle corresponds to 180° of physical rotation for ideal crossed polarizers and 90° on this scale. **Stop calibration** interrupts the sweep between motor bursts. XYZ moves are paused during calibration. The sweep is bounded by ten minutes and 400,000 motor steps.
+The sweep uses one observed bright maximum and one adjacent dark minimum on a continuous part of the ADC travel. It assigns the maximum **0°** and the minimum **90°**, then returns to **0°**. These landmarks are separated by 90° of physical rotation with two ideal linear polarizers. The sweep can encounter the two landmarks in either order. **Stop calibration** interrupts the sweep between motor bursts. XYZ moves are paused during calibration. The sweep is bounded by ten minutes and 400,000 motor steps. [Malus's law](https://openstax.org/books/university-physics-volume-3/pages/1-7-polarization)
 
-The PHS21 rotates mechanically through 360°, with a specified electrical angle of 300° ±10°. Calibration may pass through the electrical gap. Both dark references and the bright maximum must be observed on the same continuous ADC arc. If a reference falls in the gap, use the manual calibration on a measurable arc. Subsequent angle commands stay within the fitted arc.
+The PHS21 rotates mechanically through 360°, with a specified electrical angle of 300° ±10°. Calibration may pass through the electrical gap while looking for a pair. The two references must be observed on the same continuous ADC arc, and subsequent angle commands stay within that arc. The measured range may not extend to 180° after automatic calibration.
 
 ## View the calibration curve
 
@@ -21,7 +21,7 @@ Click **View calibration curve** to reopen the latest sweep. SCOPIO saves it aft
 ## Teach 0°, 90°, and 180° from the UI
 
 1. Click **Read angle**. Set **Motor steps** and use **Step −** or **Step +** to rotate the polarizer. Each click sends one signed jog. The default is 40 motor steps. The step controls work before angle calibration and can pass through the electrical gap.
-2. Open **Manual calibration**. Use the motor jog buttons to line up the 0°, 90°, and 180° references in the same direction within a single continuous ADC arc. With a fixed analyzer, start at an extinction minimum, then use the adjacent maximum and the following minimum. You can also use physical angle marks.
+2. Open **Manual calibration**. Use the motor jog buttons to line up the 0°, 90°, and 180° references in the same direction within a single continuous ADC arc. With a fixed analyzer, start at a bright maximum, then use the adjacent minimum and the following maximum. You can also use physical angle marks.
 3. Click **Set 0°**, **Set 90°**, or **Set 180°** at its corresponding position. Each capture shows the measured ADC count. The third valid capture activates angle control using two ADC intervals, with the first mark as 0°. Use **Go to angle** to move within this range.
 
 The captures and the active calibration last for the current stage session. **Clear captures** lets you teach a fresh set of points while retaining the active calibration. Angle moves require valid feedback within the calibrated arc. If a motor jog takes you beyond it, use the step controls to return.
@@ -47,7 +47,7 @@ Use the authenticated [gateway service endpoint](API.md) at `POST /api/v1/servic
 | Clear captures | `{"operation":"clear_references"}` | Clears the captured points for teaching a new calibration. |
 | Find optical zero | `{"operation":"zero","start_deg":30,"end_deg":100}` | Sweeps a calibrated interval, refines its darkest point, and returns there. |
 | Auto-calibrate | `{"operation":"calibrate"}` | Starts a background sweep. Query `calibration_status` until `calibrating` is false. Send `cancel_calibration` to stop it. |
-| Move to angle | `{"operation":"move","angle_deg":180}` | Moves to 180° on the active calibration scale, if it lies inside the calibrated arc. |
+| Move to angle | `{"operation":"move","angle_deg":90}` | Moves to 90° on the active calibration scale, if it lies inside the calibrated arc. |
 
 For example, from a ROS 2 shell with the SCOPIO workspace sourced:
 

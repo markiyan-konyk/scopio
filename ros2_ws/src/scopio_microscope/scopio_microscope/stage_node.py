@@ -18,7 +18,7 @@ from scopio_interfaces.action import MoveStagePath, ScanRegion
 
 from .polarizer import REFERENCE_ANGLES, PolarizerCalibration, adc_input, read_adc_counts
 from .polarizer_curve import PolarizerCurve
-from .polarizer_sweep import FIRST_DARK_ANGLE_DEG, sweep_optical_arc
+from .polarizer_sweep import sweep_optical_arc
 
 
 # A v0.5 HAT talks over the header UART with no USB id, so auto-detection can never find it.
@@ -401,7 +401,7 @@ class StageNode(Node):
             if operation == "calibrate":
                 if not active:
                     self._polarizer_sweep_stop.clear()
-                    self._polarizer_sweep_result = (True, "Looking for two dark positions with a bright maximum between")
+                    self._polarizer_sweep_result = (True, "Looking for a bright maximum and dark minimum")
                     self._polarizer_sweep_thread = threading.Thread(target=self._run_polarizer_sweep)
                     self._polarizer_sweep_thread.start()
                 active = True
@@ -433,19 +433,19 @@ class StageNode(Node):
             self._polarizer_curve.begin(self.polarizer_adc_path, "Scanning for optical calibration")
             self._enable_polarizer_motor()
             deadline = time.monotonic() + 600
-            calibration, first_dark = sweep_optical_arc(
+            calibration, bright = sweep_optical_arc(
                 self.polarizer_adc_path, step, self._polarizer_brightness, deadline,
                 on_sample=self._polarizer_curve.add_sample)
             with self._polarizer_sweep_lock:
-                self._polarizer_sweep_result = (True, "Returning to the first dark position (90°)")
-            calibration.move(first_dark, step, deadline)
+                self._polarizer_sweep_result = (True, "Returning to the bright position (0°)")
+            calibration.move(bright, step, deadline)
             if self._polarizer_sweep_stop.is_set():
                 raise RuntimeError("Polarizer calibration stopped")
             self.polarizer = calibration
-            self._polarizer_zero = first_dark - FIRST_DARK_ANGLE_DEG
+            self._polarizer_zero = bright
             self._polarizer_references.clear()
             state = "complete"
-            result = (True, "Calibrated both dark positions at 90° and 180°")
+            result = (True, "Calibrated bright maximum at 0° and dark minimum at 90°")
         except Exception as exc:
             if self._polarizer_sweep_stop.is_set():
                 state = "stopped"
