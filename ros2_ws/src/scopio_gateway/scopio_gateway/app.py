@@ -2,8 +2,12 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Path as PathParameter
+
+from fastapi.responses import FileResponse
 
 from . import camera_proxy
 from .auth import keystore, require_api_key
@@ -122,6 +126,17 @@ async def camera_focus():
 
 
 app.websocket("/api/v1/ws")(websocket_endpoint)
+
+
+@app.get("/api/v1/temperature/recordings/{run_id}", dependencies=[Depends(require_api_key)])
+async def temperature_recording(
+    run_id: str = PathParameter(pattern=r"^[0-9a-f]{32}$"),
+):
+    filename = f"{run_id}.csv"
+    recording = Path("/data/temperature_runs") / filename
+    if not recording.is_file():
+        raise HTTPException(404, "Temperature recording not found")
+    return FileResponse(recording, media_type="text/csv", filename=filename)
 
 
 @app.get("/")

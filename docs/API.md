@@ -164,3 +164,22 @@ Behaviour worth knowing:
 - [scopio_interfaces/README.md](../ros2_ws/src/scopio_interfaces/README.md): every request and message field
 - [scopio_gateway/README.md](../ros2_ws/src/scopio_gateway/README.md): how the gateway works inside
 - [SECURITY.md](SECURITY.md): keys and exposure
+
+## Temperature programs
+
+In the Scopio Apps UI, open **Temperature → Program & live plots**. The panel plots the latest five minutes of measured temperature and signed TEC current. Add warming ramps, cooling ramps, and constant-temperature holds in the order they should run, then select **Run and record**. The controller must report enabled output and no faults. Targets use the controller's active temperature units and must fit its configured limits.
+
+Ramps advance the setpoint at a positive rate in degrees per minute. The first ramp starts from the current setpoint and subsequent ramps start from the preceding target. A hold commands its target immediately and its timer starts when the setpoint is commanded. Actual temperature may lag the setpoint.
+
+The microscope records UTC time, elapsed time, step, measured temperature, setpoint, units, current, voltage, and faults at the temperature status polling rate. The run continues if the page closes. **Stop** ends the sequence at the last commanded setpoint with TEC output left enabled. Controller faults or a lost reading terminate the run. **Download CSV** retrieves the latest recording after the run ends. Docker also retains recordings in `ros2_ws/data/temperature_runs/`.
+
+The same operations are available through `POST /api/v1/service/temperature/call`:
+
+```json
+{
+  "method": "program_start",
+  "args": "[[{\"kind\":\"warm\",\"target\":25,\"rate\":2},{\"kind\":\"hold\",\"target\":25,\"duration_s\":60},{\"kind\":\"cool\",\"target\":20,\"rate\":1}],\"C\"]"
+}
+```
+
+Call `program_status` for progress and the run ID, or `program_stop` to stop. Manual instrument commands are paused during a run. Fetch a recording with authenticated `GET /api/v1/temperature/recordings/<run_id>`.

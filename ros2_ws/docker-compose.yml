@@ -68,6 +68,7 @@ services:
       - scopio
     volumes:
       - ./secrets:/secrets:ro
+      - ./data/temperature_runs:/data/temperature_runs:ro
     environment:
       - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
       - SCOPIO_API_KEYS_FILE=/secrets/api_keys.json

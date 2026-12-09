@@ -15,10 +15,19 @@ from scopio_interfaces.srv import InstrumentCall
 from .connect_guard import ConnectGuard
 from .drivers import dispatch
 from .drivers.TC10LAB import TC10LAB
+from .temperature_program import TemperatureProgram
 
 MAX_FAILURES = 3
 
+PROGRAM_METHODS = ("program_start", "program_status", "program_stop")
+
 META_METHODS = (
+    {"name": "program_start", "signature": "(steps, units)",
+     "doc": "Run and record warming, cooling and hold steps."},
+    {"name": "program_status", "signature": "()",
+     "doc": "Return the current or most recent temperature program status."},
+    {"name": "program_stop", "signature": "()",
+     "doc": "Stop the temperature program and hold its last setpoint."},
     {"name": "list_methods", "signature": "()",
      "doc": "List every method callable through this node."},
     {"name": "reconnect", "signature": "()",
@@ -37,8 +46,10 @@ class TemperatureNode(Node):
         self.declare_parameter("reconnect_period", 15.0)
         self.declare_parameter("units", "C")
 
-        # Held across _connect/_release: a service reconnect must not race the timer into two sessions.
+        # Serialize polling, service calls, and session changes with program transitions.
         self._lock = threading.RLock()
+        directory = self.declare_parameter("recording_directory", "temperature_runs").value
+        self.program = TemperatureProgram(directory)
         self.tc = None
         self.idn = ""
         self.last_error = ""
@@ -108,6 +119,8 @@ class TemperatureNode(Node):
 
     def _release(self):
         with self._lock:
+            self.program.stop(self.tc)
+            self.state = {}
             tc, self.tc = self.tc, None
             if tc is None:
                 return False
@@ -125,6 +138,10 @@ class TemperatureNode(Node):
                 "will reconnect.")
 
     def _publish_status(self):
+        with self._lock:
+            self._poll_status()
+
+    def _poll_status(self):
         tc = self.tc
         if tc is not None:
             try:
@@ -133,7 +150,12 @@ class TemperatureNode(Node):
                 self._failures = 0
             except Exception as exc:
                 self.state = {}
+                if self.program.running:
+                    self.program.finish(tc, "failed", str(exc))
                 self._note_failure(exc)
+            else:
+                if self.program.running:
+                    self.program.sample(tc, self.state)
 
         s = self.state
         msg = TemperatureStatus()
@@ -153,6 +175,10 @@ class TemperatureNode(Node):
         self.status_pub.publish(msg)
 
     def _on_call(self, request, response):
+        with self._lock:
+            return self._call_locked(request, response)
+
+    def _call_locked(self, request, response):
         method = (request.method or "").strip()
         response.result = "null"
 
@@ -165,6 +191,28 @@ class TemperatureNode(Node):
             response.success = True
             response.result = dispatch.to_json(self.tc is not None)
             response.error = ""
+            return response
+        if method in PROGRAM_METHODS:
+            try:
+                if method == "program_start" and self.tc is None:
+                    raise ValueError("TC10 LAB is unavailable")
+                args, kwargs = dispatch.parse_args(request.args, request.kwargs)
+                handlers = {
+                    "program_start": lambda steps, units: self.program.start(self.tc, steps, units),
+                    "program_stop": lambda: self.program.stop(self.tc),
+                    "program_status": self.program.status,
+                }
+                result = handlers[method](*args, **kwargs)
+                response.result = dispatch.to_json(result)
+                response.success = method != "program_start" or result["state"] == "running"
+                response.error = "" if response.success else result["error"]
+            except (dispatch.DispatchError, TypeError, ValueError, OSError, RuntimeError) as exc:
+                response.success = False
+                response.error = str(exc)
+            return response
+        if self.program.running:
+            response.success = False
+            response.error = "Stop the temperature program before issuing manual instrument calls"
             return response
         if method == "reconnect":
             self._release()
@@ -201,13 +249,15 @@ class TemperatureNode(Node):
 
     def destroy_node(self):
         # The TEC output is left as-is: a sample held at temperature survives a restart.
-        tc = self.tc
-        if tc is not None:
-            try:
-                tc.local()
-            except Exception:
-                pass
-        self._release()
+        with self._lock:
+            tc = self.tc
+            self.program.stop(tc)
+            if tc is not None:
+                try:
+                    tc.local()
+                except Exception:
+                    pass
+            self._release()
         super().destroy_node()
 
 
