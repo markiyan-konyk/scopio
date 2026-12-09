@@ -1,4 +1,4 @@
-"""Find a usable ADC arc, degree scale, and optical zero from a camera sweep."""
+"""Calibrate the 90° and 180° dark references from a camera sweep."""
 
 from math import atan2, hypot, pi
 from time import monotonic
@@ -6,8 +6,12 @@ from time import monotonic
 from .polarizer import PolarizerCalibration, read_adc_counts
 
 
+FIRST_DARK_ANGLE_DEG = 90.0
+SECOND_DARK_ANGLE_DEG = 180.0
+
+
 def fit_optical_arc(adc_path, samples):
-    """Fit Malus' law to one monotonic ADC segment in positive motor direction."""
+    """Find two observed minima and the intervening peak on one ADC arc."""
     import numpy as np
 
     if len(samples) < 16:
@@ -24,8 +28,8 @@ def fit_optical_arc(adc_path, samples):
         return None
 
     best = None
-    # One optical cycle is 180°. Require at least 110° in the observed arc.
-    for cycles in np.linspace(110 / 180, 1.4, 160):
+    # Scan slightly beyond one optical cycle to bracket both minima.
+    for cycles in np.linspace(0.85, 1.75, 181):
         phase = 2 * pi * cycles * position
         basis = np.column_stack((np.ones_like(position), np.cos(phase), np.sin(phase)))
         offset, cosine, sine = np.linalg.lstsq(basis, levels, rcond=None)[0]
@@ -37,13 +41,24 @@ def fit_optical_arc(adc_path, samples):
     if residual > 0.08 * contrast or not 0.8 * contrast <= 2 * hypot(cosine, sine) <= 1.3 * contrast:
         return None
     first_peak = atan2(sine, cosine) / (2 * pi)
-    peaks = [(first_peak + turn) / cycles for turn in range(-1, 3)]
     minima = [(first_peak + turn + 0.5) / cycles for turn in range(-1, 3)]
-    interior_minima = [point for point in minima if 0.04 < point < 0.96]
-    if not interior_minima or not any(0.04 < point < 0.96 for point in peaks):
+    interior_minima = [point for point in minima if 0.03 < point < 0.97]
+    if len(interior_minima) < 2:
+        return None
+    first_dark, second_dark = interior_minima[:2]
+    peak = (first_dark + second_dark) / 2
+
+    # Require measured dark, bright, and dark samples near the fitted extrema.
+    landmarks = (first_dark, peak, second_dark)
+    nearest = [int(np.argmin(np.abs(position - point))) for point in landmarks]
+    if any(abs(position[index] - point) > 0.05 for index, point in zip(nearest, landmarks)):
+        return None
+    first_level, peak_level, second_level = levels[nearest]
+    if (max(first_level, second_level) > np.min(levels) + 0.2 * contrast
+            or peak_level < np.max(levels) - 0.2 * contrast):
         return None
 
-    span = 180 * cycles
+    span = (SECOND_DARK_ANGLE_DEG - FIRST_DARK_ANGLE_DEG) * cycles
     # Allow a few counts of readback noise at the measured ends.
     margin = 8 if count_span > 0 else -8
     degrees_per_count = span / count_span
@@ -53,8 +68,7 @@ def fit_optical_arc(adc_path, samples):
             span + 2 * margin * degrees_per_count, step_span / span)
     except ValueError:
         return None
-    minimum = min(interior_minima, key=lambda point: abs(point - 0.5))
-    return calibration, span * minimum + margin * degrees_per_count
+    return calibration, span * first_dark + margin * degrees_per_count
 
 
 def sweep_optical_arc(adc_path, step_motor, brightness, deadline):
@@ -95,4 +109,5 @@ def sweep_optical_arc(adc_path, step_motor, brightness, deadline):
         result = fit_optical_arc(adc_path, samples)
         if result is not None:
             return result
-    raise RuntimeError("No optical calibration found within the sweep limit. Check the analyzer and fixed exposure")
+    raise RuntimeError(
+        "No dark–bright–dark sequence found on one ADC arc. Check the analyzer, exposure, and potentiometer gap")

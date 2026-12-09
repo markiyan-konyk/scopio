@@ -51,7 +51,7 @@ class PolarizerCalibration:
     def __post_init__(self):
         if (abs(self.end_counts - self.start_counts) < 100
                 or not 0 < self.span_deg <= 300
-                or not 1 <= abs(self.steps_per_deg) <= 1000):
+                or not 1 <= abs(self.steps_per_deg) <= 2000):
             raise ValueError("Set measured polarizer counts, span and signed steps per degree")
         if self.mid_counts is not None:
             low, high = sorted((self.start_counts, self.end_counts))
