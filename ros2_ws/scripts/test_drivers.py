@@ -1080,6 +1080,56 @@ def _camera_server():
     return pi_camera_server
 
 
+def test_flat_field_flattens_and_neutralizes_the_raw_white_reference():
+    import numpy as np
+
+    cs = _camera_server()
+    # Each colour has a different baseline and spatial profile.
+    x = np.arange(1640) / 1640
+    signals = {"R": 400 - 140 * x, "G": 200 - 30 * x, "B": 300 - 70 * x}
+    reference = np.empty((2464, 3280), dtype="<u2")
+    raw_format = "SGRBG10"
+    for index, colour in enumerate(raw_format[1:5]):
+        reference[index // 2::2, index % 2::2] = 64 + signals[colour]
+
+    tables, gains = cs.tables_from_imx219_raw(reference, raw_format)
+    luminance, red, blue = map(np.asarray, tables)
+    assert gains["red_gain"] < 1 and gains["blue_gain"] < 1
+    target = np.array_split(signals["G"].astype(int), 16)[0].mean()
+    for colour, shading, gain in (
+        ("R", luminance * red, gains["red_gain"]),
+        ("G", luminance, 1.0),
+        ("B", luminance * blue, gains["blue_gain"]),
+    ):
+        signal = np.array([part.mean() for part in np.array_split(signals[colour].astype(int), 16)])
+        np.testing.assert_allclose(np.tile(signal, 12) * shading * gain, target)
+        np.testing.assert_allclose(shading.min(), 1.0)
+
+
+def test_camera_calibration_installs_the_measured_white_balance():
+    from unittest.mock import Mock, patch
+
+    cs = _camera_server()
+    camera = Mock(camera_properties={"Model": "imx219"},
+                  camera_controls={"AwbEnable": None, "ColourGains": None})
+    settings = {"mode": "detail", "exposure": 10000, "analogue_gain": 1.0,
+                "red_gain": 2.4, "blue_gain": 2.5}
+    gains = {"red_gain": 0.8, "blue_gain": 1.2}
+    base = {"algorithms": [{"rpi.alsc": {"corner_strength": 2.0}}]}
+    tables = ([1.0] * 192,) * 3
+    with patch.multiple(
+        cs, Picamera2=Mock(load_tuning_file=Mock(return_value=base)), picam2=camera,
+        CALIBRATION_PATH=object(), load_calibration=Mock(return_value={}),
+        get_controls=Mock(return_value=settings), capture_flat_field=Mock(return_value=(tables, gains)),
+        restore_camera=Mock(), save_calibration=Mock(),
+    ):
+        assert cs.calibrate_camera() == gains
+        tuning, restored = cs.restore_camera.call_args.args
+        assert restored == {**settings, **gains}
+        assert "corner_strength" not in tuning["algorithms"][0]["rpi.alsc"]
+        cs.save_calibration.assert_called_once_with({"tuning": tuning, **gains})
+
+
 class MonoCamera:
     """A monochrome sensor: no AwbEnable, no ColourGains, no Saturation."""
 
@@ -1268,6 +1318,24 @@ def test_camera_state_follows_what_the_camera_server_is_doing():
     assert node.cam["red_gain"] == 1.5 and node.cam["blue_gain"] == 2.5
     assert node.exposure_budget == 80000
     assert 19.0 <= node._server_fps <= 20.5, node._server_fps
+
+
+def test_camera_startup_keeps_server_white_balance():
+    import time
+
+    node = _bridge({})
+    node._server_ok_at = time.monotonic()
+    node._push_retry_at = 0.0
+    payloads = []
+    node._bridge_http = lambda method, path, payload: payloads.append(payload)
+
+    node._sync_bridge_controls()
+    assert node._pushed_controls
+    assert "red_gain" not in payloads[-1] and "blue_gain" not in payloads[-1]
+
+    node._apply_controls(set_colour=True)
+    assert payloads[-1]["red_gain"] == 4.0
+    assert payloads[-1]["blue_gain"] == 4.0
 
 
 def test_the_bridge_ingests_only_when_someone_wants_frames():

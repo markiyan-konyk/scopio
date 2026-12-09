@@ -16,7 +16,7 @@ from picamera2 import Picamera2
 from picamera2.encoders import MJPEGEncoder
 from picamera2.outputs import FileOutput
 
-from flat_field import tables_from_imx219_raw, tuning_with_lens_shading
+from flat_field import BAYER_FORMATS, tables_from_imx219_raw, tuning_with_lens_shading
 
 # Loopback by default: this server has no auth, so it must never face the LAN.
 HOST = os.environ.get("CAM_HOST", "127.0.0.1")
@@ -45,6 +45,7 @@ state = {
 }
 # Filled in when the sensor opens: {"detail": {...}, "fast": {...}}.
 available_modes = {}
+_manual_white_balance = False
 
 
 def pick_modes(sensor_modes, max_detail_w=None):
@@ -107,6 +108,7 @@ def supported(controls):
 
 def apply_controls(d):
     """Apply a partial dict of settings (framerate, exposure, gains, image controls)."""
+    global _manual_white_balance
     c = {}
     fps = _num(d.get("framerate"))
     if fps:
@@ -129,8 +131,9 @@ def apply_controls(d):
     # Gains only if positive: a 0 is a half-filled request, not a black frame (same for `if x:` above).
     red, blue = _num(d.get("red_gain")), _num(d.get("blue_gain"))
     if red or blue:
-        r = red if red else state["red_gain"]
-        b = blue if blue else state["blue_gain"]
+        current = get_controls() if not _manual_white_balance and not (red and blue) else state
+        r = red if red else current["red_gain"]
+        b = blue if blue else current["blue_gain"]
         c["AwbEnable"] = False
         c["ColourGains"] = (r, b)
         state["red_gain"], state["blue_gain"] = r, b
@@ -152,15 +155,19 @@ def apply_controls(d):
 
     if c and picam2 is not None:
         picam2.set_controls(supported(c))
+        if "ColourGains" in c and "ColourGains" in picam2.camera_controls:
+            _manual_white_balance = True
     return get_controls()
 
 
 def do_white_balance():
     """One-shot AWB: enable auto, let it settle, then lock the measured gains; returns them."""
+    global _manual_white_balance
     if "AwbEnable" not in picam2.camera_controls:
         return {"error": "this sensor has no auto white balance "
                          "(monochrome — there are no colour gains to measure)"}
     picam2.set_controls({"AwbEnable": True})
+    _manual_white_balance = False
     time.sleep(1.2)
     md = picam2.capture_metadata()
     gains = md.get("ColourGains")
@@ -168,6 +175,7 @@ def do_white_balance():
         return {"error": "no gains reported"}
     r, b = float(gains[0]), float(gains[1])
     picam2.set_controls({"AwbEnable": False, "ColourGains": (r, b)})
+    _manual_white_balance = True
     state["red_gain"], state["blue_gain"] = r, b
     return {"red_gain": r, "blue_gain": b}
 
@@ -186,13 +194,13 @@ def capture_flat_field(cam, exposure, analogue_gain):
         },
     ))
     raw = cam.camera_configuration()["raw"]
-    if raw["format"] != "SBGGR10" or raw["size"] != size:
-        raise RuntimeError("The camera did not configure full-resolution BGGR10")
+    if raw["format"] not in BAYER_FORMATS or raw["size"] != size:
+        raise RuntimeError("The camera did not configure full-resolution unpacked Bayer10")
     cam.start()
     try:
         with cam.captured_request(flush=True) as request:
             frame = request.make_array("raw").view("<u2")[:, :size[0]]
-            return tables_from_imx219_raw(frame)
+            return tables_from_imx219_raw(frame, raw["format"])
     finally:
         cam.stop()
 
@@ -247,16 +255,15 @@ def restore_camera(tuning, settings):
     global picam2
     camera = Picamera2(tuning=tuning) if tuning is not None else Picamera2()
     try:
-        with output.condition:
-            previous_frame = output.frames
         _configure(camera, settings["mode"])
         picam2 = camera
+        apply_controls(settings)
         with output.condition:
+            previous_frame = output.frames
             if not output.condition.wait_for(
                 lambda: output.frames > previous_frame, timeout=5.0
             ):
                 raise RuntimeError("The camera did not resume streaming")
-        apply_controls(settings)
     except Exception:
         picam2 = None
         camera.close()
@@ -264,35 +271,39 @@ def restore_camera(tuning, settings):
 
 
 def calibrate_camera():
-    global picam2, camera_error
+    global picam2, camera_error, _manual_white_balance
 
     if CALIBRATION_PATH is None:
         return {"error": "Camera calibration storage is not configured"}
     if picam2.camera_properties.get("Model") != "imx219":
         return {"error": "Flat-field calibration requires an IMX219 sensor"}
+    if not {"AwbEnable", "ColourGains"} <= picam2.camera_controls.keys():
+        return {"error": "The camera does not support manual white balance"}
 
     previous = load_calibration()
     base_tuning = Picamera2.load_tuning_file(
         "imx219.json", dir="/usr/share/libcamera/ipa/rpi/vc4"
     )
     settings = get_controls()
+    previous_settings = dict(settings)
+    if _manual_white_balance:
+        previous_settings.update(red_gain=state["red_gain"], blue_gain=state["blue_gain"])
+    else:
+        del previous_settings["red_gain"], previous_settings["blue_gain"]
     camera = picam2
     picam2 = None
 
     try:
         try:
             camera.stop_recording()
-            tables = capture_flat_field(
+            tables, gains = capture_flat_field(
                 camera, settings["exposure"], settings["analogue_gain"]
             )
             tuning = tuning_with_lens_shading(base_tuning, *tables)
         finally:
             camera.close()
 
-        restore_camera(tuning, settings)
-        gains = do_white_balance()
-        if "error" in gains:
-            raise RuntimeError(gains["error"])
+        restore_camera(tuning, {**settings, **gains})
         save_calibration({"tuning": tuning, **gains})
         return gains
     except Exception as exc:
@@ -300,7 +311,8 @@ def calibrate_camera():
             if picam2 is not None:
                 camera, picam2 = picam2, None
                 camera.close()
-            restore_camera(previous.get("tuning"), settings)
+            _manual_white_balance = False
+            restore_camera(previous.get("tuning"), previous_settings)
         except Exception as recovery_error:
             camera_error = f"Calibration failed: {exc}. Recovery failed: {recovery_error}"
             threading.Thread(target=open_camera_forever, daemon=True, name="camera-recovery").start()
@@ -318,6 +330,8 @@ def set_mode(name):
         if name == state["mode"]:
             return get_controls()
         previous = state["mode"]
+        gains = ({key: state[key] for key in ("red_gain", "blue_gain")}
+                 if _manual_white_balance else {})
         picam2.stop_recording()
         try:
             _configure(picam2, name)
@@ -325,10 +339,10 @@ def set_mode(name):
             # The sensor is stopped here: restore the old mode, never leave it dark.
             print(f"mode {name} failed ({exc}); restoring {previous}", flush=True)
             _configure(picam2, previous)
-            apply_controls({})
+            apply_controls(gains)
             return {"error": f"could not switch to {name}: {exc}; "
                              f"still in {previous}"}
-        apply_controls({})      # re-assert exposure/gains onto the new config
+        apply_controls(gains)
     return get_controls()
 
 

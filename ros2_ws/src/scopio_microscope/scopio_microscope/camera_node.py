@@ -194,19 +194,21 @@ class CameraNode(Node):
     # ------------------------------------------------------------------ #
     #  Control math
     # ------------------------------------------------------------------ #
-    def _apply_controls(self):
+    def _apply_controls(self, *, set_colour=False):
         if self.bridge_url is None:
             return
-        # colour_gain is folded into the red/blue gains the server applies.
-        cg = self.cam["colour_gain"]
-        self._bridge_http("POST", "/controls", {
-            "red_gain": self.cam["red_gain"] * cg,
-            "blue_gain": self.cam["blue_gain"] * cg,
+        controls = {
             "exposure": int(self.cam["exposure"]),
             "analogue_gain": self.cam["analogue_gain"],
             "contrast": self.cam["contrast"], "saturation": self.cam["saturation"],
             "brightness": self.cam["brightness"], "sharpness": self.cam["sharpness"],
-        })
+        }
+        if set_colour:
+            # Leave the server's white balance alone unless colour was requested.
+            cg = self.cam["colour_gain"]
+            controls.update(red_gain=self.cam["red_gain"] * cg,
+                            blue_gain=self.cam["blue_gain"] * cg)
+        self._bridge_http("POST", "/controls", controls)
 
     def _apply_framerate(self, fps):
         """Set capture fps, deriving exposure/gain to keep exposure_us * analogue_gain constant."""
@@ -354,7 +356,10 @@ class CameraNode(Node):
                 if val <= 0 and key in self._POSITIVE_ONLY:
                     raise ValueError(f"{key} must be > 0 (NaN = leave unchanged)")
                 self.cam[key] = val
-            self._apply_controls()
+            self._apply_controls(set_colour=any(
+                not math.isnan(getattr(request, key))
+                for key in ("red_gain", "blue_gain", "colour_gain")
+            ))
             response.success = True
             response.message = "ok"
         except Exception as e:

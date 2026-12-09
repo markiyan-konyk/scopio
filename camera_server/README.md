@@ -57,8 +57,16 @@ Every endpoint answers **503** until the sensor is open, with a body that says w
 **`POST /white_balance`** turns auto white balance on, waits about 1.2 s, reads the gains libcamera chose and locks them as manual gains, so they do not drift. It answers 409 on a monochrome sensor.
 
 **`POST /calibrate`** expects a uniformly illuminated blank field and targets
-the Pi 4 with the IMX219. It interrupts MJPEG briefly to capture a full-resolution
-raw frame and reload libcamera tuning. The gateway exposes this operation at
+the Pi 4 with the IMX219. Remove the specimen, keep the optics and illumination
+you plan to use for imaging, and adjust exposure if the reference is too dark or
+overexposed. Calibration briefly interrupts MJPEG to capture a full-resolution
+raw frame and reload libcamera tuning. It uses the reciprocal of the
+black-level-subtracted reference for spatial shading correction and locks red
+and blue gains measured from that same frame to neutralize the background.
+The colour-crosstalk correction in the paper requires separate red, green, and
+blue reference measurements. [Bowman et al. (2020)](https://doi.org/10.5334/joh.20)
+
+The gateway exposes this operation at
 `POST /api/v1/camera/calibrate`. Compose sets `CAM_CALIBRATION_PATH` to a file
 in its persistent camera volume. For a host installation, set that variable to
 a file in an existing directory writable by the service.
