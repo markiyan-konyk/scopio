@@ -71,10 +71,12 @@ def fit_optical_arc(adc_path, samples):
     return calibration, span * first_dark + margin * degrees_per_count
 
 
-def sweep_optical_arc(adc_path, step_motor, brightness, deadline):
+def sweep_optical_arc(adc_path, step_motor, brightness, deadline, on_sample=None):
     """Search for a fit while keeping bursts and total sweep travel bounded."""
     counts = read_adc_counts(adc_path)
     samples = [(0, counts, brightness(deadline))]
+    if on_sample is not None:
+        on_sample(*samples[0], segment_start=True)
     steps = 0
     last_change = 0
     last_counts = counts
@@ -97,7 +99,8 @@ def sweep_optical_arc(adc_path, step_motor, brightness, deadline):
             continue
 
         sign = 1 if change > 0 else -1
-        if abs(change) > 2400 or (direction and sign != direction):
+        segment_start = abs(change) > 2400 or (direction and sign != direction)
+        if segment_start:
             # Restart the sample series at a discontinuity. Never fit across the gap.
             samples.clear()
             direction = 0
@@ -105,7 +108,10 @@ def sweep_optical_arc(adc_path, step_motor, brightness, deadline):
         else:
             direction = sign
             burst = max(16, min(256, round(burst * 300 / abs(change))))
-        samples.append((steps, counts, brightness(deadline)))
+        sample = (steps, counts, brightness(deadline))
+        samples.append(sample)
+        if on_sample is not None:
+            on_sample(*sample, segment_start=bool(segment_start))
         result = fit_optical_arc(adc_path, samples)
         if result is not None:
             return result

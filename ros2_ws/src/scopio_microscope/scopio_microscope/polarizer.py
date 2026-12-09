@@ -39,6 +39,31 @@ def read_adc_counts(adc_path):
     return median(int(channel.read_text()) for _ in range(3))
 
 
+def adc_voltage_scale(adc_path):
+    """Return the IIO offset in counts and scale in volts per count."""
+    def attribute(channel, name, default):
+        specific = channel.with_name(channel.name.removesuffix("_raw") + "_" + name)
+        shared = channel.with_name("in_voltage_" + name)
+        for path in (specific, shared):
+            try:
+                return float(path.read_text())
+            except FileNotFoundError:
+                continue
+        return default
+
+    try:
+        channel = adc_input(adc_path)
+        if not channel.name.startswith("in_voltage") or not channel.name.endswith("_raw"):
+            return None
+        offset = attribute(channel, "offset", 0.0)
+        millivolts = attribute(channel, "scale", 0.0)
+        if isfinite(offset) and isfinite(millivolts) and millivolts > 0:
+            return offset, millivolts / 1000
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
 @dataclass(frozen=True)
 class PolarizerCalibration:
     adc_path: str
@@ -127,7 +152,7 @@ class PolarizerCalibration:
             angle = measured
         return angle
 
-    def find_zero(self, start, end, step_motor, brightness, deadline):
+    def find_zero(self, start, end, step_motor, brightness, deadline, on_sample=None):
         self.check_target(start)
         self.check_target(end)
         if not 20 <= end - start <= 180:
@@ -135,7 +160,11 @@ class PolarizerCalibration:
 
         def sample(target):
             actual = self.move(target, step_motor, deadline)
-            return brightness(deadline), actual
+            counts = read_adc_counts(self.adc_path) if on_sample is not None else None
+            intensity = brightness(deadline)
+            if on_sample is not None:
+                on_sample(counts, intensity)
+            return intensity, actual
 
         intervals = round((end - start) / 5)
         coarse = [sample(start + (end - start) * i / intervals)

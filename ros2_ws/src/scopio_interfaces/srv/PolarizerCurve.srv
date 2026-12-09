@@ -1,0 +1,7 @@
+# Read the live or most recently saved polarizer calibration trace.
+---
+string state
+string message
+string started_at
+string storage_error
+scopio_interfaces/PolarizerSample[] samples

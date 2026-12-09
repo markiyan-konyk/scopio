@@ -12,11 +12,12 @@ from rclpy.node import Node
 from rclpy.qos import QoSProfile, DurabilityPolicy, HistoryPolicy
 from sensor_msgs.msg import CompressedImage
 
-from scopio_interfaces.msg import Calibration, StagePosition
-from scopio_interfaces.srv import MoveAbs, PolarizerControl, StageJog
+from scopio_interfaces.msg import Calibration, PolarizerSample, StagePosition
+from scopio_interfaces.srv import MoveAbs, PolarizerControl, PolarizerCurve as PolarizerCurveService, StageJog
 from scopio_interfaces.action import MoveStagePath, ScanRegion
 
 from .polarizer import REFERENCE_ANGLES, PolarizerCalibration, adc_input, read_adc_counts
+from .polarizer_curve import PolarizerCurve
 from .polarizer_sweep import FIRST_DARK_ANGLE_DEG, sweep_optical_arc
 
 
@@ -57,6 +58,7 @@ class StageNode(Node):
         self.declare_parameter("polarizer_end_counts", 0)
         self.declare_parameter("polarizer_span_deg", 0.0)
         self.declare_parameter("polarizer_steps_per_deg", 0.0)
+        self.declare_parameter("polarizer_curve_path", "polarizer_calibration_curve.json")
 
         # One lock for the session and the moves: never swap the board out mid-move.
         self._lock = threading.RLock()
@@ -108,8 +110,11 @@ class StageNode(Node):
 
         cb = ReentrantCallbackGroup()
         if self.polarizer_adc_path:
+            self._polarizer_curve = PolarizerCurve(self.get_parameter("polarizer_curve_path").value)
             self.create_subscription(CompressedImage, "image/compressed", self._on_camera_frame, 1)
             self.create_service(PolarizerControl, "polarizer/control", self._on_polarizer,
+                                callback_group=cb)
+            self.create_service(PolarizerCurveService, "polarizer/curve", self._on_polarizer_curve,
                                 callback_group=cb)
         self.create_service(StageJog, "stage/jog", self._on_jog, callback_group=cb)
         self.create_service(MoveAbs, "stage/move_abs", self._on_move_abs, callback_group=cb)
@@ -339,9 +344,7 @@ class StageNode(Node):
                     self.polarizer.move(self._polarizer_zero + request.angle_deg,
                                         self._step_polarizer, deadline)
                 else:
-                    self._polarizer_zero = self.polarizer.find_zero(
-                        request.start_deg, request.end_deg, self._step_polarizer,
-                        self._polarizer_brightness, deadline)
+                    self._polarizer_zero = self._find_polarizer_zero(request, deadline)
             elif operation != "read":
                 raise ValueError("Unknown polarizer operation")
             status = self._read_polarizer(response, counts)
@@ -352,6 +355,45 @@ class StageNode(Node):
         finally:
             self._lock.release()
         return response
+
+    def _on_polarizer_curve(self, _request, response):
+        curve = self._polarizer_curve.snapshot()
+        response.state = curve["state"]
+        response.message = curve["message"]
+        response.started_at = curve["started_at"]
+        response.storage_error = curve["storage_error"]
+        response.samples = [
+            PolarizerSample(
+                elapsed_s=float(sample["elapsed_s"]), motor_steps=sample["motor_steps"],
+                intensity=float(sample["intensity"]), adc_counts=sample["adc_counts"],
+                adc_voltage_v=float("nan") if sample["adc_voltage_v"] is None else float(sample["adc_voltage_v"]),
+                segment_start=sample["segment_start"],
+            )
+            for sample in curve["samples"]
+        ]
+        return response
+
+    def _find_polarizer_zero(self, request, deadline):
+        steps = 0
+
+        def step(delta):
+            nonlocal steps
+            self._step_polarizer(delta)
+            steps += delta
+
+        def record(counts, intensity):
+            self._polarizer_curve.add_sample(steps, counts, intensity)
+
+        self._polarizer_curve.begin(self.polarizer_adc_path, "Scanning for optical zero")
+        try:
+            zero = self.polarizer.find_zero(
+                request.start_deg, request.end_deg, step, self._polarizer_brightness,
+                deadline, on_sample=record)
+        except Exception as exc:
+            self._polarizer_curve.finish("failed", str(exc))
+            raise
+        self._polarizer_curve.finish("complete", "Optical zero set")
+        return zero
 
     def _manage_polarizer_sweep(self, operation, response):
         with self._polarizer_sweep_lock:
@@ -385,11 +427,15 @@ class StageNode(Node):
                 self._polarizer_sweep_result = (False, "Stage or polarizer is busy")
             return
         motor_was_enabled = self._polarizer_motor_enabled
+        state = "failed"
+        result = (False, "Polarizer calibration was interrupted")
         try:
+            self._polarizer_curve.begin(self.polarizer_adc_path, "Scanning for optical calibration")
             self._enable_polarizer_motor()
             deadline = time.monotonic() + 600
             calibration, first_dark = sweep_optical_arc(
-                self.polarizer_adc_path, step, self._polarizer_brightness, deadline)
+                self.polarizer_adc_path, step, self._polarizer_brightness, deadline,
+                on_sample=self._polarizer_curve.add_sample)
             with self._polarizer_sweep_lock:
                 self._polarizer_sweep_result = (True, "Returning to the first dark position (90°)")
             calibration.move(first_dark, step, deadline)
@@ -398,13 +444,19 @@ class StageNode(Node):
             self.polarizer = calibration
             self._polarizer_zero = first_dark - FIRST_DARK_ANGLE_DEG
             self._polarizer_references.clear()
+            state = "complete"
             result = (True, "Calibrated both dark positions at 90° and 180°")
         except Exception as exc:
+            if self._polarizer_sweep_stop.is_set():
+                state = "stopped"
             result = (False, str(exc))
             if not motor_was_enabled and self._polarizer_motor_enabled:
                 self._restore_three_motor_mode()
         finally:
-            self._lock.release()
+            try:
+                self._polarizer_curve.finish(state, result[1])
+            finally:
+                self._lock.release()
         with self._polarizer_sweep_lock:
             self._polarizer_sweep_result = result
 

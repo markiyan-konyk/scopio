@@ -118,11 +118,19 @@ class PolarizerTest(unittest.TestCase):
             self.calibration.move(80, lambda steps: self.step(-steps), monotonic() + 2)
 
     def test_finds_and_returns_to_darkness(self):
+        samples = []
+
+        def intensity(angle):
+            return 20 + (angle - 53.4) ** 2 / 10
+
         result = self.calibration.find_zero(
-            20, 80, self.step, lambda _: 20 + (self.angle - 53.4) ** 2 / 10,
-            monotonic() + 2)
+            20, 80, self.step, lambda _: intensity(self.angle), monotonic() + 2,
+            on_sample=lambda counts, level: samples.append((counts, level)))
         self.assertAlmostEqual(result, 53.4, delta=1)
         self.assertAlmostEqual(self.angle, result, delta=0.1)
+        self.assertEqual(len(samples), 22)  # 13 coarse and 9 fine samples
+        for counts, level in samples:
+            self.assertAlmostEqual(level, intensity((5000 - counts) / 40))
 
     def test_flat_camera_image_does_not_set_zero(self):
         with self.assertRaisesRegex(RuntimeError, "contrast"):

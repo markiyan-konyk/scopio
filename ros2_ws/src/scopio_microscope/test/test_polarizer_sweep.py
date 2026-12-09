@@ -60,6 +60,7 @@ class OpticalCalibrationTest(unittest.TestCase):
     def test_skips_potentiometer_dead_zone_and_resumes_sampling(self):
         angle = 290.0
         bursts = []
+        recorded = []
 
         def step(steps):
             nonlocal angle
@@ -69,9 +70,17 @@ class OpticalCalibrationTest(unittest.TestCase):
         def counts(_path):
             return round(1000 + 65 * min(300, angle))
 
+        def record(steps, raw, intensity, segment_start):
+            self.assertEqual(raw, counts("auto"))
+            self.assertAlmostEqual(intensity, light(angle))
+            recorded.append((steps, segment_start))
+
         with patch("scopio_microscope.polarizer_sweep.read_adc_counts", counts):
-            calibration, first_dark = sweep_optical_arc("auto", step, lambda _: light(angle), monotonic() + 5)
+            calibration, first_dark = sweep_optical_arc(
+                "auto", step, lambda _: light(angle), monotonic() + 5, on_sample=record)
         expected_first_dark = (1000 + 65 * 47 - calibration.start_counts) / 130
         self.assertAlmostEqual(first_dark, expected_first_dark, delta=1.5)
         self.assertAlmostEqual(calibration.steps_per_deg, 200, delta=5)
         self.assertTrue(all(0 < steps <= 256 for steps in bursts))
+        self.assertEqual(recorded[0], (0, True))
+        self.assertTrue(any(segment_start for _, segment_start in recorded[1:]))

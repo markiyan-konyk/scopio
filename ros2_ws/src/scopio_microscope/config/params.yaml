@@ -20,6 +20,7 @@
     polarizer_end_counts: 0
     polarizer_span_deg: 0.0
     polarizer_steps_per_deg: 0.0
+    polarizer_curve_path: "polarizer_calibration_curve.json"  # stored in /data in Docker
 
 /scopio/galvo_node:
   ros__parameters:

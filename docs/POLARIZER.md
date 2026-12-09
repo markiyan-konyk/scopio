@@ -12,6 +12,12 @@ The sweep fits the measured intensity to [Malus's law](https://openstax.org/book
 
 The PHS21 rotates mechanically through 360°, with a specified electrical angle of 300° ±10°. Calibration may pass through the electrical gap. Both dark references and the bright maximum must be observed on the same continuous ADC arc. If a reference falls in the gap, use the manual calibration on a measurable arc. Subsequent angle commands stay within the fitted arc.
 
+## View the calibration curve
+
+The UI opens a live plot beside the controls during **Auto-calibrate** and **Find optical zero**. The left axis shows the same camera intensity used by the calibration. The right axis shows ADC voltage against the same elapsed time. Voltage uses the [Linux IIO channel scale and offset](https://raw.githubusercontent.com/torvalds/linux/master/Documentation/ABI/testing/sysfs-bus-iio). If the scale is unavailable, the right axis shows raw ADC counts. Breaks in the trace indicate a new continuous ADC segment.
+
+Click **View calibration curve** to reopen the latest sweep. SCOPIO saves it after each measured sample, including partial traces from failed or stopped sweeps, to `ros2_ws/data/polarizer_calibration_curve.json` on the Pi. The file survives container rebuilds and reboots. The authenticated gateway exposes it through `POST /api/v1/service/polarizer/curve` with an empty JSON body.
+
 ## Teach 0°, 90°, and 180° from the UI
 
 1. Click **Read angle**. Set **Motor steps** and use **Step −** or **Step +** to rotate the polarizer. Each click sends one signed jog. The default is 40 motor steps. The step controls work before angle calibration and can pass through the electrical gap.

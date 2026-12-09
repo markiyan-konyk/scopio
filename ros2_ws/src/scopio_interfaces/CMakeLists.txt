@@ -17,9 +17,11 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/AwgStatus.msg"
   "msg/TemperatureStatus.msg"
   "msg/Calibration.msg"
+  "msg/PolarizerSample.msg"
   # ---- Services ----
   "srv/StageJog.srv"
   "srv/PolarizerControl.srv"
+  "srv/PolarizerCurve.srv"
   "srv/MoveAbs.srv"
   "srv/SetCameraControls.srv"
   "srv/SetFramerate.srv"
