@@ -1080,33 +1080,89 @@ def _camera_server():
     return pi_camera_server
 
 
-def test_flat_field_flattens_and_neutralizes_the_raw_white_reference():
+def test_flat_field_neutralizes_bright_and_dim_raw_references():
     import numpy as np
 
     cs = _camera_server()
     # Each colour has a different baseline and spatial profile.
     x = np.arange(1640) / 1640
     signals = {"R": 400 - 140 * x, "G": 200 - 30 * x, "B": 300 - 70 * x}
+    signals = {colour: (np.rint(signal / 4) * 4).astype(int)
+               for colour, signal in signals.items()}
+    offsets = {"R": 72, "G": 61, "B": 68}
     reference = np.empty((2464, 3280), dtype="<u2")
+    short_reference = np.empty_like(reference)
     raw_format = "SGRBG10"
     for index, colour in enumerate(raw_format[1:5]):
-        reference[index // 2::2, index % 2::2] = 64 + signals[colour]
+        plane = np.s_[index // 2::2, index % 2::2]
+        reference[plane] = offsets[colour] + signals[colour]
+        short_reference[plane] = offsets[colour] + signals[colour] // 4
 
-    tables, gains = cs.tables_from_imx219_raw(reference, raw_format)
+    tables, gains, black_levels = cs.calibrate_blank_field(
+        cs.imx219_raw_grids(reference, raw_format),
+        cs.imx219_raw_grids(short_reference, raw_format),
+        0.25,
+    )
+    np.testing.assert_allclose(black_levels, [72, 61, 68])
     luminance, red, blue = map(np.asarray, tables)
     assert gains["red_gain"] < 1 and gains["blue_gain"] < 1
-    target = np.array_split(signals["G"].astype(int), 16)[0].mean()
-    for colour, shading, gain in (
-        ("R", luminance * red, gains["red_gain"]),
-        ("G", luminance, 1.0),
-        ("B", luminance * blue, gains["blue_gain"]),
+    target = np.array_split(signals["G"], 16)[0].mean()
+    for colour, shading, gain, black in (
+        ("R", luminance * red, gains["red_gain"], black_levels[0]),
+        ("G", luminance, 1.0, black_levels[1]),
+        ("B", luminance * blue, gains["blue_gain"], black_levels[2]),
     ):
-        signal = np.array([part.mean() for part in np.array_split(signals[colour].astype(int), 16)])
-        np.testing.assert_allclose(np.tile(signal, 12) * shading * gain, target)
+        signal = np.tile([part.mean() for part in np.array_split(signals[colour], 16)], 12)
+        for intensity in (1.0, 0.025, 0.0):
+            sample = offsets[colour] + intensity * signal
+            np.testing.assert_allclose((sample - black) * shading * gain, intensity * target)
         np.testing.assert_allclose(shading.min(), 1.0)
 
 
-def test_camera_calibration_installs_the_measured_white_balance():
+def test_flat_field_rejects_unstable_black_level_estimates():
+    import numpy as np
+
+    cs = _camera_server()
+    reference = np.full((4, 12, 16), 264.0)
+    short = np.full_like(reference, 114.0)
+    short[:, :6] += 10
+    with np.testing.assert_raises_regex(ValueError, "stable black level"):
+        cs.calibrate_blank_field(reference, short, 0.25)
+    with np.testing.assert_raises_regex(ValueError, "exposures are too close"):
+        cs.calibrate_blank_field(reference, short, 1.0)
+
+
+def test_flat_field_capture_uses_measured_exposure_ratio_at_fixed_gain():
+    from contextlib import nullcontext
+    from unittest.mock import Mock, patch
+
+    import numpy as np
+
+    cs = _camera_server()
+    camera = Mock(camera_controls={"ExposureTime": (100, 100000, 10000)})
+    camera.camera_configuration.return_value = {
+        "raw": {"format": "SRGGB10", "size": (3280, 2464)},
+    }
+    requests = []
+    for exposure in (8000, 1900):
+        request = Mock()
+        request.get_metadata.return_value = {"ExposureTime": exposure, "AnalogueGain": 2.0}
+        request.make_array.return_value = np.zeros((2, 4), dtype=np.uint8)
+        requests.append(nullcontext(request))
+    camera.captured_request.side_effect = requests
+    calibrate = Mock()
+    with patch.multiple(cs, imx219_raw_grids=Mock(side_effect=["bright", "dim"]),
+                        calibrate_blank_field=calibrate):
+        cs.capture_flat_field(camera, 8010, 2.0)
+    controls = [call.args[0] for call in camera.set_controls.call_args_list]
+    assert [control["ExposureTime"] for control in controls] == [8010, 2000]
+    assert all(control["AeEnable"] is False and control["AnalogueGain"] == 2.0
+               for control in controls)
+    assert camera.stop.call_count == 2
+    calibrate.assert_called_once_with("bright", "dim", 1900 / 8000)
+
+
+def test_camera_calibration_installs_the_measured_black_level_and_white_balance():
     from unittest.mock import Mock, patch
 
     cs = _camera_server()
@@ -1115,19 +1171,37 @@ def test_camera_calibration_installs_the_measured_white_balance():
     settings = {"mode": "detail", "exposure": 10000, "analogue_gain": 1.0,
                 "red_gain": 2.4, "blue_gain": 2.5}
     gains = {"red_gain": 0.8, "blue_gain": 1.2}
-    base = {"algorithms": [{"rpi.alsc": {"corner_strength": 2.0}}]}
+    base = {"algorithms": [
+        {"rpi.black_level": {"black_level": 4096, "black_level_func": [1, 4096, 8, 4100]}},
+        {"rpi.alsc": {"corner_strength": 2.0}},
+    ]}
     tables = ([1.0] * 192,) * 3
+    camera.capture_metadata.return_value = {"SensorBlackLevels": (4608, 3936, 3936, 4352)}
+
+    def restore_camera(tuning, settings):
+        cs.picam2 = camera
+
     with patch.multiple(
         cs, Picamera2=Mock(load_tuning_file=Mock(return_value=base)), picam2=camera,
         CALIBRATION_PATH=object(), load_calibration=Mock(return_value={}),
-        get_controls=Mock(return_value=settings), capture_flat_field=Mock(return_value=(tables, gains)),
-        restore_camera=Mock(), save_calibration=Mock(),
+        get_controls=Mock(return_value=settings),
+        capture_flat_field=Mock(return_value=(tables, gains, [72, 61.5, 68])),
+        restore_camera=Mock(side_effect=restore_camera), save_calibration=Mock(),
     ):
         assert cs.calibrate_camera() == gains
         tuning, restored = cs.restore_camera.call_args.args
         assert restored == {**settings, **gains}
-        assert "corner_strength" not in tuning["algorithms"][0]["rpi.alsc"]
+        assert tuning["algorithms"][0]["rpi.black_level"] == {
+            "black_level": 4096, "black_level_r": 4608, "black_level_g": 3936, "black_level_b": 4352,
+        }
+        assert "corner_strength" not in tuning["algorithms"][1]["rpi.alsc"]
         cs.save_calibration.assert_called_once_with({"tuning": tuning, **gains})
+
+        cs.save_calibration.reset_mock()
+        camera.capture_metadata.return_value = {"SensorBlackLevels": (4096,) * 4}
+        assert "did not apply" in cs.calibrate_camera()["error"]
+        cs.save_calibration.assert_not_called()
+        assert cs.restore_camera.call_args.args[0] is None
 
 
 class MonoCamera:

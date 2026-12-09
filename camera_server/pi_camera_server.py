@@ -4,6 +4,7 @@
 import io
 import os
 import json
+import math
 import time
 import socketserver
 import threading
@@ -16,7 +17,13 @@ from picamera2 import Picamera2
 from picamera2.encoders import MJPEGEncoder
 from picamera2.outputs import FileOutput
 
-from flat_field import BAYER_FORMATS, tables_from_imx219_raw, tuning_with_lens_shading
+from flat_field import (
+    BAYER_FORMATS,
+    IMX219_TO_ISP_SCALE,
+    calibrate_blank_field,
+    imx219_raw_grids,
+    tuning_with_lens_shading,
+)
 
 # Loopback by default: this server has no auth, so it must never face the LAN.
 HOST = os.environ.get("CAM_HOST", "127.0.0.1")
@@ -181,28 +188,43 @@ def do_white_balance():
 
 
 def capture_flat_field(cam, exposure, analogue_gain):
-    """Capture a raw reference while MJPEG recording is stopped."""
+    """Capture the same blank field at two exposures with fixed analogue gain."""
     size = (3280, 2464)
     cam.configure(cam.create_still_configuration(
         main={"size": (640, 480), "format": "RGB888"},
         raw={"size": size, "format": "SBGGR10"},
         sensor={"output_size": size, "bit_depth": 10},
-        controls={
-            "AeEnable": False,
-            "ExposureTime": exposure,
-            "AnalogueGain": analogue_gain,
-        },
     ))
     raw = cam.camera_configuration()["raw"]
     if raw["format"] not in BAYER_FORMATS or raw["size"] != size:
         raise RuntimeError("The camera did not configure full-resolution unpacked Bayer10")
-    cam.start()
-    try:
-        with cam.captured_request(flush=True) as request:
-            frame = request.make_array("raw").view("<u2")[:, :size[0]]
-            return tables_from_imx219_raw(frame, raw["format"])
-    finally:
-        cam.stop()
+
+    def capture(exposure_time):
+        cam.set_controls({
+            "AeEnable": False,
+            "ExposureTime": exposure_time,
+            "AnalogueGain": analogue_gain,
+        })
+        cam.start()
+        try:
+            with cam.captured_request(flush=True) as request:
+                metadata = request.get_metadata()
+                frame = request.make_array("raw").view("<u2")[:, :size[0]]
+                return imx219_raw_grids(frame, raw["format"]), metadata
+        finally:
+            cam.stop()
+
+    reference, full = capture(exposure)
+    if not full.get("ExposureTime") or not full.get("AnalogueGain"):
+        raise RuntimeError("The camera did not report the blank-field exposure and gain")
+    minimum_exposure = int(cam.camera_controls["ExposureTime"][0])
+    short_reference, short = capture(max(minimum_exposure, full["ExposureTime"] // 4))
+    if not short.get("ExposureTime") or not math.isclose(
+        short.get("AnalogueGain", 0), full["AnalogueGain"], rel_tol=0.001
+    ):
+        raise RuntimeError("Could not capture two blank fields at the same analogue gain")
+    return calibrate_blank_field(reference, short_reference,
+                                 short["ExposureTime"] / full["ExposureTime"])
 
 
 def _configure(cam, name):
@@ -296,14 +318,19 @@ def calibrate_camera():
     try:
         try:
             camera.stop_recording()
-            tables, gains = capture_flat_field(
+            tables, gains, black_levels = capture_flat_field(
                 camera, settings["exposure"], settings["analogue_gain"]
             )
-            tuning = tuning_with_lens_shading(base_tuning, *tables)
+            tuning = tuning_with_lens_shading(base_tuning, *tables, black_levels=black_levels)
         finally:
             camera.close()
 
         restore_camera(tuning, {**settings, **gains})
+        expected = [round(black_levels[index] * IMX219_TO_ISP_SCALE)
+                    for index in (0, 1, 1, 2)]
+        reported = picam2.capture_metadata().get("SensorBlackLevels", ())
+        if list(reported) != expected:
+            raise RuntimeError("libcamera did not apply the measured sensor black levels")
         save_calibration({"tuning": tuning, **gains})
         return gains
     except Exception as exc:

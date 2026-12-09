@@ -58,11 +58,13 @@ Every endpoint answers **503** until the sensor is open, with a body that says w
 
 **`POST /calibrate`** expects a uniformly illuminated blank field and targets
 the Pi 4 with the IMX219. Remove the specimen, keep the optics and illumination
-you plan to use for imaging, and adjust exposure if the reference is too dark or
-overexposed. Calibration briefly interrupts MJPEG to capture a full-resolution
-raw frame and reload libcamera tuning. It uses the reciprocal of the
-black-level-subtracted reference for spatial shading correction and locks red
-and blue gains measured from that same frame to neutralize the background.
+you plan to use for imaging, and keep the illumination steady. Use the analogue
+gain you plan to image with and adjust exposure if the blank field is too dark
+or overexposed. Calibration briefly interrupts MJPEG to capture two
+full-resolution raw frames at different exposures. It estimates each colour's
+black level from that pair and applies it in libcamera before spatial shading
+correction and white balance. Rerun this calibration to update an earlier
+white-field calibration with measured black levels.
 The colour-crosstalk correction in the paper requires separate red, green, and
 blue reference measurements. [Bowman et al. (2020)](https://doi.org/10.5334/joh.20)
 
