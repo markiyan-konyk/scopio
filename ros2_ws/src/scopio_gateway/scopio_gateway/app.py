@@ -106,7 +106,7 @@ async def set_camera_controls(body: dict = Body(default={})):
 
 @app.post("/api/v1/camera/mode", dependencies=[Depends(require_api_key)])
 async def set_camera_mode(body: dict = Body(default={})):
-    """Switch the sensor between 'detail' (full field of view) and 'fast' (highest fps); see `modes` in controls."""
+    """Switch to a camera preset advertised in `modes` in the camera controls."""
     return await camera_proxy.forward("POST", "/mode", json_body=body)
 
 

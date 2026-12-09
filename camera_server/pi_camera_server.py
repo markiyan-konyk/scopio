@@ -50,7 +50,7 @@ state = {
     "mode": os.environ.get("CAM_MODE", "detail"), "width": SIZE[0], "height": SIZE[1],
     "window": SIZE[0],   # sensor pixels across the frame; see pick_modes
 }
-# Filled in when the sensor opens: {"detail": {...}, "fast": {...}}.
+# Filled in when the sensor opens, keyed by preset name.
 available_modes = {}
 _manual_white_balance = False
 
@@ -99,7 +99,7 @@ def blank_field_preview_rgb(frame, size):
 
 
 def pick_modes(sensor_modes, max_detail_w=None):
-    """Pick 'detail' (fastest full-FOV mode) and 'fast' (highest fps) from the advertised modes."""
+    """Offer the detail and fast presets plus additional native sensor resolutions."""
     modes = [m for m in (sensor_modes or []) if m.get("size")]
     if not modes:
         return {}
@@ -127,10 +127,21 @@ def pick_modes(sensor_modes, max_detail_w=None):
                 # um/px depends on window/size, not size alone: a crop keeps the scale.
                 "window": [crop[2], crop[3]] if crop else [m["size"][0], m["size"][1]]}
 
-    # The fastest full-FOV mode, not the biggest: 3280x2464 runs near 21 fps and gets scaled down anyway.
+    # Prefer the fastest full-field readout for the default preview.
     detail = max(full_fov, key=lambda m: (fps(m), area(m["size"])))
     fastest = max(modes, key=lambda m: (fps(m), -area(m["size"])))
-    return {"detail": spec(detail, max_detail_w), "fast": spec(fastest)}
+    presets = {"detail": spec(detail, max_detail_w), "fast": spec(fastest)}
+    # The camera configuration selects the sensor by output size.
+    seen_sizes = {tuple(fastest["size"])}
+    if presets["detail"]["size"] == presets["detail"]["sensor"]:
+        seen_sizes.add(tuple(detail["size"]))
+    for mode in sorted(modes, key=lambda m: (tuple(m["size"]), window(m), fps(m)), reverse=True):
+        size = tuple(mode["size"])
+        if size not in seen_sizes:
+            width, height = size
+            presets[f"{width}x{height}"] = spec(mode)
+            seen_sizes.add(size)
+    return presets
 
 
 _warned_unsupported = set()
@@ -296,7 +307,9 @@ def capture_flat_field(cam, exposure, analogue_gain, *, auto_expose, exposure_bu
 
 def _configure(cam, name):
     """Configure `cam` for one of pick_modes()'s modes and start MJPEG recording."""
-    spec = available_modes.get(name) or available_modes["detail"]
+    if name not in available_modes:
+        name = "detail"
+    spec = available_modes[name]
     fps = spec["fps"] or state["framerate"]
     protect_shadows = (cam.camera_properties.get("Model") == "imx219"
                        and "ColourGains" in cam.camera_controls)

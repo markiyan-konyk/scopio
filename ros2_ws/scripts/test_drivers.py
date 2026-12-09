@@ -1344,8 +1344,6 @@ def test_detail_mode_keeps_the_whole_field_of_view():
     assert modes["detail"]["sensor"] == [1640, 1232], modes["detail"]
     assert modes["detail"]["full_fov"] is True
     assert modes["detail"]["fps"] == 41.9
-    # 3280x2464 is bigger but half the rate, and gets scaled for the network
-    # anyway -- it buys nothing over the binned full-frame mode.
     assert modes["fast"]["sensor"] == [640, 480]
     assert modes["fast"]["fps"] == 206.7
     assert modes["fast"]["full_fov"] is False, "the fast mode IS a crop; say so"
@@ -1356,16 +1354,27 @@ def test_detail_mode_keeps_the_whole_field_of_view():
     binning = lambda m: m["window"][0] / m["size"][0]
     assert binning(modes["detail"]) == binning(modes["fast"]) == 2.0
 
-    # A different module must get its own best two, with no code change.
+    assert list(modes) == ["detail", "fast", "3280x2464", "1920x1080"]
+    assert modes["1920x1080"] == {
+        "sensor": [1920, 1080], "size": [1920, 1080], "fps": 47.6,
+        "full_fov": False, "window": [1920, 1080],
+    }
+    assert modes["3280x2464"]["size"] == [3280, 2464]
+    assert modes["3280x2464"]["full_fov"] is True
+
+    # Another module advertises its own resolutions.
     m3 = cs.pick_modes(IMX708, max_detail_w=1640)
     assert m3["detail"]["sensor"] == [2304, 1296] and m3["detail"]["full_fov"]
     assert m3["fast"]["sensor"] == [1536, 864]
+    assert m3["2304x1296"]["size"] == [2304, 1296]
+    assert m3["4608x2592"]["full_fov"] is True
 
     # The detail STREAM is capped for the network while the SENSOR mode is not,
     # so the field of view survives the cap; aspect ratio has to survive it too.
     capped = cs.pick_modes(IMX708, max_detail_w=1152)
     assert capped["detail"]["sensor"] == [2304, 1296], "cap must not change the mode"
     assert capped["detail"]["size"] == [1152, 648]
+    assert list(cs.pick_modes(IMX219[:1], max_detail_w=1640)) == ["detail", "fast"]
     assert cs.pick_modes([]) == {}
 
 

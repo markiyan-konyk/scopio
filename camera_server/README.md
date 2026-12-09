@@ -25,7 +25,7 @@ On `http://127.0.0.1:8081`. There is **no authentication**: this server must nev
 | `GET /stream.mjpg` (also `GET /`) | Live MJPEG, `multipart/x-mixed-replace; boundary=FRAME` | 200 |
 | `GET /controls` | Current settings merged with live sensor metadata, the modes on offer, and the frame counter | 200 |
 | `POST /controls` | Set settings from a partial JSON body; returns the new settings | 200 |
-| `POST /mode` | `{"mode": "detail"}` or `{"mode": "fast"}` | 200, or **400** if refused |
+| `POST /mode` | `{"mode": "<preset>"}`, using a key from `GET /controls` → `modes` | 200, or **400** if refused |
 | `POST /white_balance` | Lock and return the saved flat-field gains, or measure them with one-shot auto white balance before calibration | 200, or **409** if refused |
 | `POST /calibrate` | Capture an IMX219 blank field, apply lens shading, lock white balance, and save the calibration | 200 with the gains, or **409** if refused |
 | `GET /focus` | `{"metric": …}`: the size in bytes of the newest JPEG. A sharper image compresses less. | 200 |
@@ -40,10 +40,10 @@ Every endpoint answers **503** until the sensor is open, with a body that says w
 | `red_gain`, `blue_gain` | Colour gains, read live |
 | `contrast`, `saturation`, `brightness`, `sharpness` | Image controls, as last set |
 | `green_gain`, `colour_gain` | Kept for compatibility; unused here |
-| `mode` | `detail` or `fast` |
+| `mode` | Active preset key |
 | `width`, `height` | The size of the frames being streamed |
 | `window` | Sensor pixels across the frame. The calibration needs it (see [calibration_node](../ros2_ws/src/scopio_microscope/README.md#calibration_node)). |
-| `modes` | What this camera module offers: `{"detail": spec, "fast": spec}`, each `{sensor, size, fps, full_fov, window}` |
+| `modes` | Available presets keyed by name, each with `{sensor, size, fps, full_fov, window}` |
 | `frames` | Frames encoded since start |
 | `frame_age_s` | Seconds since the newest frame |
 
@@ -102,14 +102,15 @@ runtime settings.
 
 ## Sensor modes
 
-You cannot have both resolution and frame rate: more pixels per frame means fewer frames per second. So the server offers two modes, chosen by `pick_modes()` from what the attached module advertises. Nothing is hard-coded per sensor.
+The server offers presets based on the resolutions and maximum frame rates advertised by the attached camera.
 
 | Mode | Picks | For |
 |---|---|---|
 | `detail` | Of the modes that see the sensor's **full field of view**, the fastest. Scaled down by the ISP to at most `CAM_DETAIL_MAX_W` pixels wide (default 1640), so it streams over a LAN. | Looking at the sample |
 | `fast` | The mode with the highest frame rate, whatever field it reads (usually cropped). | Motion, such as tracking particles |
+| `<width>x<height>` | Additional native resolutions at their advertised frame rates. | Selecting a specific resolution and sensor crop |
 
-Each mode reads a sensor rectangle (picamera2's `crop_limits`). Modes that share the largest rectangle see the whole slide; a smaller one is a centre crop, which on a microscope silently throws field of view away. That is why "1080p" is not the detail mode on an IMX219 (Camera Module 2): its 1920×1080 mode is a crop, while 1640×1232 is the full sensor binned, and faster. On that module, detail is 1640×1232 at about 42 fps, and fast is 640×480 at about 207 fps. The full 3280×2464 mode is not chosen: it tops out near 21 fps and would be scaled down for the network anyway.
+Each mode reads a sensor rectangle (picamera2's `crop_limits`). The IMX219 (Camera Module 2) offers `detail` at 1640×1232 with full field of view, `fast` at 640×480 with a crop, `1920x1080` with an intermediate crop at about 48 fps, and `3280x2464` with full field of view at about 21 fps. Native presets stream at their advertised resolution and can require more bandwidth. Clients can show `size`, `fps`, `full_fov`, and `window` from the preset metadata when presenting the choices.
 
 The server starts in `CAM_MODE` (default `detail`). A switch stops recording, reconfigures and starts again, so every open stream sees a short gap. **A switch that fails restores the previous mode** and answers 400. It never leaves the camera stopped.
 
