@@ -60,11 +60,14 @@ Every endpoint answers **503** until the sensor is open, with a body that says w
 the Pi 4 with the IMX219. Remove the specimen, keep the optics and illumination
 you plan to use for imaging, and keep the illumination steady. Use the analogue
 gain you plan to image with and adjust exposure if the blank field is too dark
-or overexposed. Calibration briefly interrupts MJPEG to capture two
-full-resolution raw frames at different exposures. It estimates each colour's
-black level from that pair and applies it in libcamera before spatial shading
-correction and white balance. Rerun this calibration to update an earlier
-white-field calibration with measured black levels.
+or overexposed. Calibration briefly interrupts MJPEG to capture a
+full-resolution raw reference, then applies lens shading and white balance.
+The reference uses the IMX219's nominal black level of 64 raw counts.
+Calibration also enables full green equalisation in the ISP, so demosaicing
+uses the mean of the two Bayer green planes, as OpenFlexure does for
+microscope optics. Rerun calibration to apply these settings to an existing
+setup. [OpenFlexure tuning code](https://gitlab.com/openflexure/openflexure-microscope-server/-/blob/23989977c2dc86f7281b14e7aa9a19db555267e6/src/openflexure_microscope_server/things/camera/picamera_tuning_file_utils.py)
+
 The colour-crosstalk correction in the paper requires separate red, green, and
 blue reference measurements. [Bowman et al. (2020)](https://doi.org/10.5334/joh.20)
 
